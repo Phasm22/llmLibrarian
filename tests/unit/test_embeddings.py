@@ -330,4 +330,7 @@ def test_watch_service_environment_keeps_embedding_contract():
         "LLMLIBRARIAN_EMBEDDING_DEVICE": "cpu",
         "LLMLIBRARIAN_EMBEDDING_BATCH_SIZE": "8",
     }
-    assert _env_for_service(settings) == settings
+    # The contract is that every embedding key reaches the watcher unchanged.
+    # _env_for_service also stamps its own markers (LLMLIBRARIAN_WATCH_SUPERVISED),
+    # so assert the subset rather than exact equality.
+    assert _env_for_service(settings).items() >= settings.items()
