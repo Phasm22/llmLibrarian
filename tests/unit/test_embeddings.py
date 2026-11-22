@@ -283,7 +283,7 @@ def test_qwen_caps_max_seq_length_per_call_side(monkeypatch):
 
 def test_qwen_loads_bf16_on_cuda_but_not_cpu(monkeypatch):
     from embeddings import QWEN3_MODEL
-    import torch
+    torch = pytest.importorskip("torch")
 
     _install_fake_chroma(monkeypatch)
     monkeypatch.delenv("LLMLIBRARIAN_EMBEDDING", raising=False)
