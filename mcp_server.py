@@ -4207,9 +4207,12 @@ if __name__ == "__main__":
 
     # Resident for days but queried in bursts: free the embedding models
     # between bursts, except while a background ingest is still using them.
-    from model_idle import start_idle_reaper
+    from model_idle import start_idle_reaper, start_memory_guard
 
     start_idle_reaper(is_busy=lambda: bool(_active_background_jobs))
+    # Long-lived servers only: a stdio process lives for one conversation.
+    if transport != "stdio":
+        start_memory_guard(is_busy=lambda: bool(_active_background_jobs))
 
     auth_provider = _auth_for_transport(transport)
     if auth_provider is not None:

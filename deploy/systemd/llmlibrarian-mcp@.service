@@ -10,6 +10,10 @@ Restart=on-failure
 RestartSec=5
 CPUQuota=80%
 MemoryMax=4G
+# Without a swap cap, growth past MemoryMax goes to swap instead of tripping a restart: the server sat on
+# 10 GB of swap after 9 days (2026-11-30). The idle self-restart (LLMLIBRARIAN_MCP_RESTART_ABOVE_MB) is the
+# gentle path; this OOM restart is the backstop.
+MemorySwapMax=1G
 Nice=5
 # Default soft limit is 1024; chromadb HTTP client + watcher retries can blow
 # through that during a re-index storm. Raise so transient socket/fd churn
