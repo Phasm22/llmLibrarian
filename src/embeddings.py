@@ -163,9 +163,12 @@ def get_embedding_function(batch_size: int | None = None, device: str | None = N
                         if resolved.startswith("cuda"):
                             # bf16 halves memory and is the dtype Qwen3-Embedding
                             # was trained/evaluated in; CPU/MPS stay fp32.
-                            import torch
-
-                            extra["model_kwargs"] = {"torch_dtype": torch.bfloat16}
+                            # A string, not torch.bfloat16: Chroma serializes the
+                            # EF's kwargs into the collection config as JSON, and a
+                            # torch.dtype makes get_or_create_collection fail
+                            # ("Type is not JSON serializable: torch.dtype").
+                            # transformers resolves the name to the same dtype.
+                            extra["model_kwargs"] = {"torch_dtype": "bfloat16"}
                         super().__init__(model_name=model, device=resolved, normalize_embeddings=True, **extra)
                         self._seq_len_lock = threading.Lock()
 
