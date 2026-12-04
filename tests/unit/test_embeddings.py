@@ -282,8 +282,8 @@ def test_qwen_caps_max_seq_length_per_call_side(monkeypatch):
 
 
 def test_qwen_loads_bf16_on_cuda_but_not_cpu(monkeypatch):
+    import json
     from embeddings import QWEN3_MODEL
-    import torch
 
     _install_fake_chroma(monkeypatch)
     monkeypatch.delenv("LLMLIBRARIAN_EMBEDDING", raising=False)
@@ -295,7 +295,10 @@ def test_qwen_loads_bf16_on_cuda_but_not_cpu(monkeypatch):
 
     monkeypatch.setenv("LLMLIBRARIAN_EMBEDDING_DEVICE", "cuda")
     cuda_ef = get_embedding_function(device="cuda")
-    assert cuda_ef.kwargs["model_kwargs"]["torch_dtype"] is torch.bfloat16
+    assert cuda_ef.kwargs["model_kwargs"]["torch_dtype"] == "bfloat16"
+    # Chroma JSON-serializes EF kwargs into the collection config; a torch.dtype
+    # here broke every CUDA `pal ask` with "not JSON serializable: torch.dtype".
+    json.dumps(cuda_ef.kwargs)
 
 
 def test_explicit_model_validation_refuses_unreadable_collection(monkeypatch):
