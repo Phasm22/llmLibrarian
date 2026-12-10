@@ -32,6 +32,15 @@ class _FakeSentenceTransformerEmbeddingFunction:
         self.kwargs = _kwargs
         self._model = _FakeModel()
 
+    def get_config(self) -> dict[str, Any]:
+        # Mirrors chromadb's SentenceTransformerEmbeddingFunction.get_config().
+        return {
+            "model_name": self.model_name,
+            "device": self.device,
+            "normalize_embeddings": self.normalize_embeddings,
+            "kwargs": self.kwargs,
+        }
+
 
 class _FakeDefaultEmbeddingFunction:
     pass
@@ -296,6 +305,28 @@ def test_qwen_loads_bf16_on_cuda_but_not_cpu(monkeypatch):
     monkeypatch.setenv("LLMLIBRARIAN_EMBEDDING_DEVICE", "cuda")
     cuda_ef = get_embedding_function(device="cuda")
     assert cuda_ef.kwargs["model_kwargs"]["torch_dtype"] is torch.bfloat16
+
+
+def test_qwen_cuda_config_is_json_serializable(monkeypatch):
+    """Chroma json-dumps get_config() when a collection is opened; torch.bfloat16 in the
+    model kwargs made every query fail ("Type is not JSON serializable: torch.dtype")."""
+    import json
+
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    from embeddings import QWEN3_MODEL
+
+    _install_fake_chroma(monkeypatch)
+    monkeypatch.delenv("LLMLIBRARIAN_EMBEDDING", raising=False)
+    monkeypatch.setenv("LLMLIBRARIAN_EMBEDDING_MODEL", QWEN3_MODEL)
+    monkeypatch.setenv("LLMLIBRARIAN_EMBEDDING_DEVICE", "cuda")
+    ef = get_embedding_function(device="cuda")
+
+    assert ef.kwargs["model_kwargs"]["torch_dtype"] is torch.bfloat16  # the model still loads in bf16
+    config = json.loads(json.dumps(ef.get_config()))
+    assert config["kwargs"]["model_kwargs"]["torch_dtype"] == "bfloat16"
+    assert config["device"] == "cuda"
 
 
 def test_explicit_model_validation_refuses_unreadable_collection(monkeypatch):
