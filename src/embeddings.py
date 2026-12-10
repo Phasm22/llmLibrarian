@@ -36,6 +36,21 @@ _QWEN3_QUERY_MAX_SEQ_LENGTH = 512
 _QWEN3_DOC_MAX_SEQ_LENGTH = 8192
 
 
+def _json_safe(value: Any) -> Any:
+    """Chroma JSON-serializes an embedding function's get_config() when a collection is
+    opened. Model kwargs can hold non-JSON objects (torch.bfloat16 on CUDA), which made
+    every query fail with "Type is not JSON serializable: torch.dtype". Keep the config
+    JSON-safe: a torch dtype becomes its name ("bfloat16"), which transformers also accepts
+    when Chroma rebuilds the function from config."""
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value).removeprefix("torch.")
+
+
 def _is_qwen3_embedding_model(model_name: str) -> bool:
     return "qwen3-embedding" in model_name.lower()
 
@@ -191,6 +206,9 @@ def get_embedding_function(batch_size: int | None = None, device: str | None = N
 
                     def __call__(self, input: Any) -> Any:
                         return self._encode(input, query=False)
+
+                    def get_config(self) -> dict[str, Any]:
+                        return _json_safe(super().get_config())
 
                     def embed_query(self, input: Any) -> Any:
                         return self._encode(input, query=True)
