@@ -22,8 +22,11 @@ ADD_DEFAULT_INCLUDE = [
 ]
 
 ADD_DEFAULT_EXCLUDE = [
-    # Obsidian / journalLinker intent cortex lives under .../cortex/; keep out of retrieval silos.
-    "/cortex/",
+    # journalLinker's intent pipeline writes its notes to <journal_dir>/intents, and the
+    # journal dir is "much thinks". Scoped to that run of segments: a bare "/intents/"
+    # (or "/cortex/") also hid hand-curated vault folders using those names (resumes,
+    # plans, profiles, the vault-root cortex bot hub).
+    "/much thinks/intents/",
     "node_modules/", ".venv/", "venv/", "env/", "__pycache__/", "vendor", "dist", "build", ".git",
     # Matching is by whole segment now, so build dirs and oddly named virtualenvs
     # that "build"/"venv" used to catch only as substrings are listed explicitly.
@@ -45,6 +48,37 @@ ADD_DEFAULT_EXCLUDE = [
     # never content. Leading slash keeps these to whole path segments.
     "/.claude/worktrees/", "/.pytest_cache/", "/.mypy_cache/", "/.ruff_cache/",
 ]
+
+
+def normalize_patterns(patterns: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Return unique non-empty patterns in first-seen order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in patterns or []:
+        pattern = str(raw).strip()
+        if not pattern or pattern in seen:
+            continue
+        seen.add(pattern)
+        out.append(pattern)
+    return out
+
+
+def merge_exclude_patterns(*pattern_groups: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Merge exclude pattern lists, preserving order and dropping duplicates.
+
+    An omitted or empty group is a no-op — it never clears patterns from other
+    groups. Callers that mean "no extras this run" pass ``None`` or ``[]`` and
+    still keep persisted / default patterns from the other arguments.
+    """
+    merged: list[str] = []
+    seen: set[str] = set()
+    for group in pattern_groups:
+        for pattern in normalize_patterns(list(group) if isinstance(group, tuple) else group):
+            if pattern in seen:
+                continue
+            seen.add(pattern)
+            merged.append(pattern)
+    return merged
 
 
 def exclude_matches(path: str | PurePath, pattern: str) -> bool:

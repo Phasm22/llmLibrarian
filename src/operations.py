@@ -159,7 +159,7 @@ def op_chroma_diagnostics(db_path: str) -> dict[str, Any]:
         "query_health_recent": latest_health,
         "storage": storage,
         "repair_ladder": {
-            "l1": "llmli repair <silo>",
+            "l1": "llmli repair <silo> --yes  # or --dry-run to preview",
             "l2": "Run diagnostics only: sqlite integrity check + segment inspection.",
             "l3": "Run llmli rehydrate to rebuild into a fresh DB path from registry sources.",
         },
@@ -304,8 +304,10 @@ def op_repair_silo(db_path: str, slug_or_name: str, verbose: bool = True) -> dic
 
     from chroma_lock import chroma_exclusive_lock
 
+    from activity_ledger import origin as activity_origin
+
     try:
-        with chroma_exclusive_lock(db_path):
+        with chroma_exclusive_lock(db_path), activity_origin("repair"):
             if verbose:
                 print(f"[repair] Wiping ChromaDB chunks for silo '{slug}'...")
             try:
@@ -400,13 +402,16 @@ def op_rehydrate_registry(
         if verbose:
             print(f"[rehydrate] Re-indexing silo '{slug}' from '{source_path}'...")
         try:
-            files_ok, failures = run_add(
-                path=source_path,
-                db_path=db,
-                incremental=False,
-                forced_silo_slug=slug,
-                display_name_override=display_name,
-            )
+            from activity_ledger import origin as activity_origin
+
+            with activity_origin("rehydrate"):
+                files_ok, failures = run_add(
+                    path=source_path,
+                    db_path=db,
+                    incremental=False,
+                    forced_silo_slug=slug,
+                    display_name_override=display_name,
+                )
             rows.append(
                 {
                     "slug": slug,
@@ -438,6 +443,59 @@ def op_rehydrate_registry(
         "errors": sum(1 for r in rows if r.get("status") == "error"),
         "results": rows,
     }
+
+
+# ---------------------------------------------------------------------------
+# op_verify_silo
+# ---------------------------------------------------------------------------
+
+def op_verify_silo(
+    db_path: str,
+    slug_or_name: str,
+    *,
+    purge: bool = False,
+) -> dict:
+    """
+    Cheap audit: report indexed manifest sources that match the silo's excludes.
+
+    Does not open Chroma for the scan (manifest only). When purge=True, removes
+    violating files via remove_single_file.
+    """
+    from exclude_enforcement import (
+        effective_excludes,
+        find_exclude_violations,
+        purge_exclude_violations,
+    )
+    from state import get_silo_exclude_patterns, list_silos, resolve_silo_to_slug
+
+    slug = resolve_silo_to_slug(db_path, slug_or_name)
+    if slug is None:
+        return {"status": "error", "error": f"silo not found: {slug_or_name!r}"}
+
+    info = next((s for s in list_silos(db_path) if s.get("slug") == slug), None)
+    excludes = effective_excludes(db_path, slug)
+    persisted = get_silo_exclude_patterns(db_path, slug)
+    violations = find_exclude_violations(db_path, slug, exclude_patterns=excludes)
+    out: dict[str, Any] = {
+        "status": "ok" if not violations else "violations",
+        "slug": slug,
+        "display_name": (info or {}).get("display_name", slug),
+        "path": (info or {}).get("path", ""),
+        "persisted_exclude_count": len(persisted),
+        "effective_exclude_count": len(excludes),
+        "violation_count": len(violations),
+        "violations": violations[:50],
+    }
+    if purge and violations:
+        purge_result = purge_exclude_violations(
+            db_path, slug, exclude_patterns=excludes
+        )
+        out["purge"] = {
+            "purged": purge_result.get("purged") or [],
+            "errors": purge_result.get("errors") or [],
+        }
+        out["status"] = "purged" if purge_result.get("purged") else "violations"
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -520,6 +578,14 @@ def op_inspect_silo(db_path: str, slug_or_name: str, top: int = 50) -> dict:
         for src, count in sorted_files
     ]
 
+    exclude_violations: list[dict[str, Any]] = []
+    try:
+        from exclude_enforcement import find_exclude_violations
+
+        exclude_violations = find_exclude_violations(db_path, slug)
+    except Exception:
+        exclude_violations = []
+
     return {
         "slug": slug,
         "display_name": display,
@@ -530,6 +596,8 @@ def op_inspect_silo(db_path: str, slug_or_name: str, top: int = 50) -> dict:
         "total_files": len(by_source),
         "files_shown": len(files),
         "files": files,
+        "exclude_violation_count": len(exclude_violations),
+        "exclude_violations": exclude_violations[:20],
     }
 
 

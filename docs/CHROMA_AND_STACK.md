@@ -53,8 +53,8 @@ Mitigations that keep contention from surfacing as unavailability:
 - **Both locks are skipped in server mode.** `chroma run` is the only process touching the persist directory and orders access itself, so the `flock` protects nothing there — it only serializes llmLibrarian's own clients against each other. Skipping the shared lock stops queries blocking behind an index write; skipping the exclusive lock stops a `llmli add` failing outright because a peer index was mid-flight. Force either back with `LLMLIBRARIAN_CHROMA_SHARED_LOCK=1` / `LLMLIBRARIAN_CHROMA_EXCLUSIVE_LOCK=1`. In embedded mode both are always taken.
 - **Writers wait longer than readers.** A reader blocked 5s looks hung to its caller; a queued `llmli add` has nothing better to do than wait. Writers default to 120s (`LLMLIBRARIAN_CHROMA_WRITE_LOCK_TIMEOUT_SECONDS`), readers stay at 5s.
 - **Waiters back off.** Lock polling grows 20ms → 500ms instead of a fixed 100ms tick, so contending processes stop retrying in lockstep. The final sleep is clamped to the remaining budget.
-- **MCP reads skip the in-process mutex in server mode.** `mcp_server._chroma_lock` exists because two threads driving one *embedded* `PersistentClient` into the Rust HNSW writer once grew `link_lists.bin` to 680 GB. Under `chroma run` no thread touches HNSW, so the mutex only made every MCP read return `busy` for the full duration of a watcher-triggered background reindex. Reads now skip it in HTTP mode; writes (`repair_silo`, `update_file`, `remove_file`, and the background reindex write phase) still take it. Restore with `LLMLIBRARIAN_MCP_READ_LOCK=1`.
-- **MCP write tools return `busy`, not a hard error.** On an MCP lock timeout, `update_file` / `remove_file` / `repair_silo` return `{"status":"busy","busy":true,"retryable":true,...}` and do **not** call `release()` — a timed-out waiter must not clear the singleton from under the holder (that interaction previously surfaced as `Chroma HTTP server not reachable` mid-reindex). Background ingest hooks use the longer writer wait budget (default 120s) via `_acquire_chroma_lock(..., write=True)` so they can wait out a brief single-file update; watcher traffic keeps the short budget and signals busy instead of hanging the HTTP request. `pal pull --watch` retries busy without appending to `llmli_last_failures.json`.
+- **MCP skips the in-process mutex in server mode, reads and writes.** `mcp_server._chroma_lock` exists because two threads driving one *embedded* `PersistentClient` into the Rust HNSW writer once grew `link_lists.bin` to 680 GB. Under `chroma run` no thread touches HNSW. The mutex does not span the stdio and HTTP MCP processes either, so it was not the safety boundary — it only made watcher `update_file` time out for the full duration of a background reindex and record that as an ingest failure. Embedded mode still takes it for both. Restore with `LLMLIBRARIAN_MCP_READ_LOCK=1` / `LLMLIBRARIAN_MCP_WRITE_LOCK=1`.
+- **If the mutex is taken and times out, write tools return `busy`, not a hard error.** That path is embedded mode, or HTTP mode with the write lock forced. `update_file` / `remove_file` / `repair_silo` return `{"status":"busy","busy":true,"retryable":true,...}` and do **not** call `release()` — a timed-out waiter must not clear the singleton from under the holder (that interaction previously surfaced as `Chroma HTTP server not reachable` mid-reindex). Background ingest hooks use the longer writer wait budget (default 120s) via `_acquire_chroma_lock(..., write=True)` so they can wait out a brief single-file update when the mutex is actually taken; watcher traffic keeps the short budget and signals busy instead of hanging the HTTP request. `pal pull --watch` retries busy without appending to `llmli_last_failures.json`.
 
 #### Transport retry (HTTP mode)
 
@@ -107,17 +107,22 @@ Boolean variables accept `1`, `true`, `yes`, or `on` (case-insensitive).
 | `LLMLIBRARIAN_CHROMA_SHARED_LOCK` | Force the shared read flock even in server mode (default off — read lock skipped in HTTP mode) |
 | `LLMLIBRARIAN_CHROMA_EXCLUSIVE_LOCK` | Force the exclusive write flock even in server mode |
 | `LLMLIBRARIAN_MCP_READ_LOCK` | Force MCP reads to take the in-process mutex in server mode |
+| `LLMLIBRARIAN_MCP_WRITE_LOCK` | Force MCP writes to take the in-process mutex in server mode |
 
 **MCP serving**
 
 | Variable | Role |
 |----------|------|
 | `LLMLIBRARIAN_MCP_TRANSPORT` | `stdio` (default) or `streamable-http` |
-| `LLMLIBRARIAN_MCP_HOST` / `_PORT` / `_PATH` | Bind address and route for the HTTP service |
-| `LLMLIBRARIAN_MCP_PROFILE` | `full` (default) or `lite`; `lite` exposes only compact `silo_roster` and `retrieve_knowledge` tools for small-context clients. Set it only on that client's dedicated MCP process. |
-| `LLMLIBRARIAN_MCP_REQUIRE_AUTH` | Require a static bearer token on HTTP transports |
-| `LLMLIBRARIAN_MCP_AUTH_TOKEN` | The bearer token. Used by the server *and* by the embedded-write guard's `/healthz` probe — without it that guard cannot identify an authenticated server. |
-| `LLMLIBRARIAN_MCP_BEARER_TOKEN` | Older client-side spelling, still written by `pal`; read as a fallback |
+| `LLMLIBRARIAN_MCP_HOST` / `_PORT` / `_PATH` | Bind address (default `127.0.0.1`) and route for the HTTP service. Path is routing only — not a security control. Public Funnel/port-forward exposure is not supported. |
+| `LLMLIBRARIAN_MCP_PROFILE` | `full` (default) or `lite`; `lite` exposes a compact catalog (`silo_roster`, `retrieve_knowledge`, `find_files`, `read_document`, `ask_image`) for small-context clients. Set it only on that client's dedicated MCP process. |
+| `LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW` | Optional comma-separated private silo slugs readable on both endpoints; with `named`, only these private silos open; with `none`, these override the blanket refusal. |
+| `LLMLIBRARIAN_MCP_REQUIRE_AUTH` | Require bearer auth on HTTP transports (**default `true`**, fail closed). `/healthz` stays open. |
+| `LLMLIBRARIAN_MCP_AUTH_TOKEN` | Single bearer token (default scope `read`). Used by the server *and* by the embedded-write guard's `/healthz` probe. |
+| `LLMLIBRARIAN_MCP_AUTH_TOKEN_SCOPES` | Scopes for the single token (`read` default; add `write` for operator tokens). |
+| `LLMLIBRARIAN_MCP_AUTH_TOKENS` | JSON map of per-caller tokens + scopes (preferred for Hermes/pal/mesh). |
+| `LLMLIBRARIAN_MCP_ENABLE_WRITE_TOOLS` | Expose write tools (`add_silo`, …). Default `false`; also requires a token with `write` scope. |
+| `LLMLIBRARIAN_MCP_BEARER_TOKEN` | Client-side spelling written by `pal`; read as a fallback |
 | `LLMLIBRARIAN_MCP_URL` | Full MCP endpoint for `pal`'s client, overriding host/port/path |
 
 **Recovery / testing**
@@ -131,3 +136,39 @@ Boolean variables accept `1`, `true`, `yes`, or `on` (case-insensitive).
 
 - [orchestration-matrix.md](./orchestration-matrix.md) — entry points and locks
 - [AGENTS.md](../AGENTS.md) — agent session checklist
+
+
+## Switching to Qwen3 text embeddings
+
+Set `LLMLIBRARIAN_EMBEDDING_MODEL=Qwen/Qwen3-Embedding-0.6B` in every
+reader and writer environment, including MCP and launchd watchers. Leave
+`LLMLIBRARIAN_EMBEDDING` unset (or non-`default`). The adapter uses normalized
+1024-dimensional vectors, with the model's `query` prompt only for retrieval;
+documents have no query instruction. See the
+[official model card](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B).
+The legacy default remains `all-mpnet-base-v2` so an upgrade alone does not
+invalidate an existing index.
+
+This is a full-index migration from mpnet's 768 dimensions. Incremental pulls,
+per-silo repairs, and changing the environment alone cannot migrate the shared
+collection. An explicitly selected model never falls back to ONNX. Collection
+model metadata and a dimension check reject incompatible reads and writes.
+
+1. Record counts and search results; pause all watchers and stop MCP/Chroma.
+2. Copy the complete database directory to a dated backup while Chroma is stopped.
+3. Rebuild in a fresh database directory, copying the registry (including privacy,
+   exclusions, and image-vision flags) and reusable image artifacts. Do not copy
+   the old text collection or file manifest. Use `llmli rehydrate` with the new
+   model, the fresh `LLMLIBRARIAN_DB`, and embedded Chroma explicitly selected
+   (`LLMLIBRARIAN_CHROMA_AUTODETECT=0`, no `LLMLIBRARIAN_CHROMA_HOST`).
+4. Check every rehydrate result, vector dimensions, counts, privacy, and sample
+   queries before moving the rebuilt database into the canonical path.
+5. Set the same model in all local service environments, restart Chroma and MCP,
+   resume only previously running watchers, and verify `health` and retrieval.
+
+Keep the original database and environment settings for rollback. Image vectors
+remain in their separate OpenCLIP collection and are not mixed with text vectors.
+On Apple Silicon, pin `LLMLIBRARIAN_EMBEDDING_DEVICE=mps` with a modest
+`LLMLIBRARIAN_EMBEDDING_BATCH_SIZE` for bulk migration; CPU remains suitable for
+small resident-server queries. The Qwen model is held only by the embedding cache
+and active callers, so the existing idle unloader can release it.

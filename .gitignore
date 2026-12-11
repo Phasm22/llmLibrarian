@@ -33,7 +33,6 @@ tests/fixtures/sample_images/
 
 # Local/private test cases (contains personal/local references)
 tests/unit/test_income_employer_guardrail.py
-tests/integration/test_income_year_query.py
 .env
 .env.mcp
 llmLibrarian.mcpb
@@ -49,3 +48,9 @@ llmLibrarian.mcpb
 # macOS status app (SwiftPM build products)
 macos/.build/
 macos/build/
+
+# Shared activity-ledger fixture (synthetic; read by pytest and macos/test.sh)
+!tests/fixtures/activity/db/llmli_registry.json
+
+# Local backups can contain credentials (including .env and .env.mcp).
+*.bak*

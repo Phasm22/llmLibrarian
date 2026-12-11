@@ -25,6 +25,10 @@ os.environ["LLMLIBRARIAN_ENV_BOOTSTRAPPED"] = "1"
 # tool call. Off by default here so tests can't write into the operator's real
 # audit trail; test_query_audit.py re-enables it against tmp paths.
 os.environ["LLMLIBRARIAN_QUERY_AUDIT"] = "0"
+os.environ["LLMLIBRARIAN_ACTIVITY"] = "0"
+# Reranking is on whenever sentence-transformers imports. Pin it off so the
+# suite never loads the cross-encoder, including once retrieval calls it.
+os.environ["LLMLIBRARIAN_RERANK"] = "0"
 # The MCP result cache would let one test's stubbed retrieval answer another
 # call with the same arguments. Off by default; test_mcp_result_cache.py turns it on.
 os.environ["LLMLIBRARIAN_MCP_RESULT_CACHE_SECONDS"] = "0"
@@ -105,6 +109,14 @@ def _reset_embedding_function_cache() -> Any:
     _reset_ef_cache_for_tests()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_pull_locks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep `pal pull` folder locks out of the operator's real ~/.pal/ingest_locks."""
+    pal = sys.modules.get("pal")
+    if pal is not None:
+        monkeypatch.setattr(pal, "PULL_LOCKS_DIR", tmp_path / "ingest_locks")
+
+
 @pytest.fixture
 def db_path(tmp_path: Path) -> Path:
     """Consistent temp DB path fixture for tests that need a Chroma path."""
@@ -169,3 +181,35 @@ def mock_ollama(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setitem(sys.modules, "ollama", SimpleNamespace(chat=_chat))
     return state
+
+
+# --- Image backend capability (image_embeddings.image_backend_status) ---
+# The cached probe answers "is open_clip/torch/torchvision importable here?".
+# That answer differs between an image-extra checkout and the torch-free CI
+# runner, so no test may inherit a cached answer from another test or from
+# the machine it runs on.
+@pytest.fixture(autouse=True)
+def _isolate_image_backend_cache(monkeypatch):
+    import image_embeddings
+
+    monkeypatch.setattr(image_embeddings, "_IMAGE_BACKEND_CHECK", None)
+
+
+@pytest.fixture
+def image_backend_ready(monkeypatch):
+    """For tests that assume the image backend is installed.
+
+    Pins the canonical status to ``ok`` so the test exercises the image path
+    regardless of whether the runner has torch/open_clip. Tests that need the
+    backend genuinely missing set their own status instead.
+    """
+    import image_embeddings
+    import ingest
+
+    status = {"status": "ok", "reason": None, "checked_at": 0.0}
+    fake = lambda **_kw: dict(status)  # noqa: E731
+    # ingest binds image_backend_status by name at import, so patch the consumer
+    # as well as the source; mcp_server imports it lazily from the source.
+    monkeypatch.setattr(image_embeddings, "image_backend_status", fake)
+    monkeypatch.setattr(ingest, "image_backend_status", fake)
+    return status

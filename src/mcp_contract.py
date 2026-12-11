@@ -37,16 +37,18 @@ def deterministic_alternative(
 ) -> dict[str, Any] | None:
     """The tool that answers the inventory-style reading of a question.
 
-    Full profile only: lite has none of these tools, and a recommended_action must
-    never name a tool the caller's catalog does not have.
+    A recommended_action must never name a tool the caller's catalog lacks.
+    Lite has find_files (date/filename listing) but not capabilities/list_silos.
 
     run_retrieve retrieves these questions as ordinary lookups (the router matches
     single words like "capabilities" or "inventory"); this names the tool for the
     case where the user really did mean "which file types" or "list my files".
     """
-    if not deterministic_intent or profile != "full":
+    if not deterministic_intent:
         return None
     if deterministic_intent == "CAPABILITIES":
+        if profile != "full":
+            return None
         return {
             "tool": "capabilities",
             "args": {},
@@ -65,6 +67,8 @@ def deterministic_alternative(
             ),
         }
     if deterministic_intent == "CODE_LANGUAGE":
+        if profile != "full":
+            return None
         return {
             "tool": "list_silos",
             "args": {"verbose": True},
@@ -102,19 +106,40 @@ def empty_result_action(
                 "evidence of absence. Retry the same call once the rebuild finishes."
             ),
         }
+    section_filter = result.get("section_filter") or {}
+    if section_filter and not section_filter.get("matched"):
+        return {
+            "tool": "retrieve_knowledge" if profile == "lite" else "query_personal_knowledge",
+            "args": {"query": query, **({"silo": silo} if silo else {})},
+            "reason": (
+                f"No matching passage is in a section named like {section_filter.get('section')!r}. "
+                "Retry once without section=; section names come from document headings "
+                "and a guessed name rarely matches."
+            ),
+        }
     alternative = deterministic_alternative(
         result.get("deterministic_intent"), query=query, silo=silo, profile=profile
     )
     if alternative:
         return alternative
     if profile == "lite":
+        if silo and _YEAR.search(query or ""):
+            return {
+                "tool": "find_files",
+                "args": _find_files_args(query, silo),
+                "reason": (
+                    f"Nothing in {silo!r} matched as text. If the user named a date or "
+                    "filename, call find_files. Otherwise check silo_roster for a "
+                    "better-fitting silo; do not repeat the same query."
+                ),
+            }
         return {
             "tool": "silo_roster",
             "args": {},
             "reason": (
                 f"Nothing in {silo!r} matched. Check silo_roster for a better-fitting "
-                "silo; if none fits, tell the user the index has nothing on this. "
-                "Do not repeat the same query."
+                "silo, or find_files if the user named a file or date. If none fits, "
+                "tell the user the index has nothing on this. Do not repeat the same query."
             ),
         }
     if silo:
@@ -166,10 +191,10 @@ def apply_guidance(
 # with one 40-entry exclude_patterns list repeated per silo. A 16k-context client
 # pays for every byte on every turn.
 
-# Per-chunk fields a model reads to answer and cite. Everything else (rank,
-# per-chunk confidence, chunk_index, record_type, indexed_at, _signals) is
-# pipeline state; explain_retrieval still returns the signals.
-_CHUNK_FIELDS = ("text", "score", "source", "silo", "doc_type", "section", "page", "line_start", "mtime_iso", "query")
+# Per-chunk fields a model reads to answer and cite. rank is the list position
+# (1 is the best hit). score stays off this payload: it is a distance, and sorting
+# by it undoes hybrid and rerank order. explain_retrieval still returns it.
+_CHUNK_FIELDS = ("text", "source", "silo", "doc_type", "section", "page", "line_start", "mtime_iso", "query", "read_cursor")
 _IMAGE_FIELDS = ("source_modality", "summary_status")
 
 
@@ -177,14 +202,18 @@ def slim_chunks(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Project retrieval chunks to what a model uses; drop empty fields.
 
     photo_metadata is kept once per source: every OCR region of a photo carried
-    the same capture/camera/GPS block.
+    the same capture/camera/GPS block. Frontmatter scalars landed in ``metadata``.
     """
     out: list[dict[str, Any]] = []
     photo_seen: set[str] = set()
-    for chunk in chunks:
+    for position, chunk in enumerate(chunks, start=1):
         if not isinstance(chunk, dict):
             continue
-        slim = {k: chunk[k] for k in _CHUNK_FIELDS if chunk.get(k) not in (None, "")}
+        slim = {"rank": position}
+        slim.update({k: chunk[k] for k in _CHUNK_FIELDS if chunk.get(k) not in (None, "")})
+        meta = chunk.get("metadata")
+        if isinstance(meta, dict) and meta:
+            slim["metadata"] = meta
         if chunk.get("source_modality") == "image":
             for k in _IMAGE_FIELDS:
                 if chunk.get(k):

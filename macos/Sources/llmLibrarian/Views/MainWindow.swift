@@ -32,10 +32,23 @@ struct MainWindow: View {
                 }
             }
             .background(Color(nsColor: .windowBackgroundColor))
-            .navigationTitle("\(store.page.title) — llmLibrarian")
+            .navigationTitle("\(store.page.title) — llmLibrarian" + (SampleLibrary.enabled ? " · Sample library" : ""))
         }
         .toolbar {
             ToolbarItem(placement: .principal) { StatusStrip() }
+            ToolbarItemGroup(placement: .primaryAction) {
+                Group {
+                    Button { store.showJobs = true } label: { Label("Jobs", systemImage: "list.bullet.rectangle") }
+                        .help("View running jobs, results, and saved logs")
+                    if store.page != .silos {
+                        Button { store.chooseSiloFolder() } label: { Label("Add Silo", systemImage: "plus") }
+                            .help("Add a folder (⇧⌘O)")
+                    }
+                    Button { Task { await store.refresh() } } label: { Label("Refresh", systemImage: "arrow.triangle.2.circlepath") }
+                        .help("Refresh status (⌘R)")
+                        .disabled(store.isRefreshing)
+                }.labelStyle(ToolbarActionLabelStyle(showsTitle: store.showToolbarLabels))
+            }
         }
         .environment(\.zoom, store.zoom)
         .font(Font.scaled(.body, zoom: store.zoom))
@@ -45,6 +58,7 @@ struct MainWindow: View {
         .task { await SnapshotMode.run(store: store) }
         .overlay(alignment: .bottom) { toast }
         .modifier(ProblemAlert())
+        .sheet(isPresented: $store.showJobs) { JobsView().environmentObject(store) }
         .sheet(item: $store.pendingAddRequest) { request in
             AddSiloSheet(request: request)
                 .environmentObject(store)
@@ -108,27 +122,39 @@ struct StatusStrip: View {
     @EnvironmentObject private var store: LibrarianStore
     var body: some View {
         HStack(spacing: 16) {
+            if store.isRebuildingApp {
+                ProgressView().controlSize(.mini)
+                Button("Rebuilding app…") { store.openLog(store.rebuildLogPath) }
+                    .buttonStyle(.plain)
+                    .help("Open build log")
+            }
             ForEach(store.services) { s in
-                HStack(spacing: 5) {
+                Button { store.show(service: s) } label: { HStack(spacing: 5) {
                     StatusDot(state: s.state, size: 7)
                     Text(s.kind == .chroma ? "Chroma" : "MCP")
                 }
+                }
+                .buttonStyle(.plain)
                 .help("\(s.title): \(s.stateText)")
-                .onTapGesture { store.show(service: s) }
             }
             if !store.watchers.isEmpty {
-                HStack(spacing: 5) {
+                Button { store.page = .services } label: { HStack(spacing: 5) {
                     StatusDot(state: store.watchersRunning == store.watchers.count ? .running : .attention, size: 7)
                     Text("Watchers \(store.watchersRunning) of \(store.watchers.count)")
                 }
+                }
+                .buttonStyle(.plain)
                 .help("Folder watchers running")
-                .onTapGesture { store.page = .services }
+            }
+            if !store.pendingServiceActions.isEmpty {
+                ProgressView().controlSize(.mini)
+                Text("Checking services…")
             }
             if store.jobs.contains(where: { $0.isRunning }) {
-                HStack(spacing: 5) {
+                Button { store.showJobs = true } label: { HStack(spacing: 5) {
                     ProgressView().controlSize(.mini)
                     Text(store.jobs.first { $0.isRunning }?.title ?? "Working")
-                }
+                } }.buttonStyle(.plain)
             }
         }
         .zfont(.callout)

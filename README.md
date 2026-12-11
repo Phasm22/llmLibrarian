@@ -2,7 +2,36 @@
 
 **Ask questions of your own files** — notes, code, PDFs, journals — with answers grounded in what you actually saved, not in the model’s memory of the internet.
 
-Your data stays on your machine. You choose which folders become searchable. An assistant (Cursor, Claude, etc.) can pull **cited chunks** from that index through a small **MCP server**, or you can ask in the terminal with **local Ollama** via `pal ask`.
+Your files and search index stay on your machine. You choose which folders become searchable; when a cloud assistant calls MCP, retrieved excerpts are sent to that assistant. An assistant (Cursor, Claude, etc.) can pull **cited chunks** from that index through a small **MCP server**, or you can ask in the terminal with **local Ollama** via `pal ask`.
+
+## Native macOS app
+
+See index health, manage searchable folders, control background services, and inspect
+which assistant retrieved which sources. The app lives in the menu bar and supports
+native File, Edit, View, Silo, Window, and Help commands.
+
+![llmLibrarian macOS overview: what needs action, three trends, and every collection at a glance](docs/images/macos-overview.png)
+
+*Actual app capture with synthetic sample data. Counts and service states illustrate the UI, not a benchmark.*
+
+<details>
+<summary>Folder controls and query provenance</summary>
+
+![Searchable folders with privacy and image-vision controls](docs/images/macos-silos.png)
+
+![Activity: the searches behind the Overview, with sources found and the calling assistant](docs/images/macos-activity.png)
+
+</details>
+
+The Mac app currently requires macOS 14+, Xcode Command Line Tools, and a configured
+Python checkout. It is a source build, not a standalone signed installer:
+
+```bash
+macos/build.sh --install
+```
+
+See [Mac setup and screenshot workflow](macos/README.md). The engine and CLI also run
+on Linux; the native status app is macOS-only.
 
 ---
 
@@ -59,23 +88,34 @@ There is **no** built-in “the AI remembers you forever.” Each question uses 
 
 **Privacy in one line:** the **full corpus** stays local; **only retrieved chunks** go to a cloud model when you use MCP with a cloud host. `pal ask` keeps retrieval and answer on your machine.
 
-**Private silos.** Some folders should not be reachable by a broad question at all. Mark one with `llmli private <silo>` (or `pal private <silo>`, or the lock toggle in the macOS app) and it is excluded from every unscoped query — it only answers when a caller names it with `--in <silo>` / `silo=<silo>`. The filter is applied in the query itself, not left to the calling model's judgement.
+**Private silos.** Some folders should not be reachable by a broad question at all. Mark one with `llmli private <silo> --yes` (or `pal private <silo> --yes`, or the lock toggle in the macOS app) and it is excluded from every unscoped query — it only answers when a caller names it with `--in <silo>` / `silo=<silo>`. The filter is applied in the query itself, not left to the calling model's judgement.
 
 ---
 
 ## Quick start
 
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and use Python
+3.10–3.13. Install [Ollama](https://ollama.com/) if you want local answers.
+From a fresh checkout:
+
 ```bash
+git clone https://github.com/Phasm22/llmLibrarian.git
+cd llmLibrarian
 uv venv && source .venv/bin/activate
-uv sync
-ollama pull llama3.2:latest   # only needed for pal ask / llmli ask
+uv sync --extra image --extra ocr  # image search plus OCR for image/scanned-PDF text
+ollama pull qwen3.5:9b         # default for local ask and opt-in image vision
 ```
 
-To index standalone photos, install the optional image embedding stack:
+**Every `uv sync` removes extras it was not asked to keep.** A plain `uv sync`
+after a sync with extras silently uninstalls them. Pass every extra you use on
+every sync: `uv sync --extra image` for image search, `uv sync --extra ocr` for
+OCR, or `uv sync --extra image --extra ocr` when you use both. Without the
+image extra, photo indexing parks rather than writing an incomplete index.
+When configured silos contain images and the stack is missing, the MCP server
+and each watcher log one `WARNING` at startup, and `/healthz` reports
+`image_backend: "missing"` with `image_backend_required: true`.
 
-```bash
-uv sync --extra image
-```
+Core-only install (no photos): plain `uv sync` is enough.
 
 Photo questions use two stages: `query_personal_knowledge` searches the sibling
 image-vector collection and returns candidate image paths; when a candidate has
@@ -93,7 +133,7 @@ pal ls
 pal ask --in my-project "what is this repo about?"
 ```
 
-For **Cursor**, run the MCP server (`./scripts/run_mcp_http.sh`; see [docs/CHROMA_AND_STACK.md](docs/CHROMA_AND_STACK.md#server-mode-the-supported-deployment)) and connect to `http://127.0.0.1:8765`. Call `list_silos` before trusting retrieval.
+For **Cursor**, run the MCP server (`./scripts/run_mcp_http.sh`; see [docs/CHROMA_AND_STACK.md](docs/CHROMA_AND_STACK.md#server-mode-the-supported-deployment)) and connect to `http://127.0.0.1:8765/mcp` with a bearer token from `.env.mcp` (`LLMLIBRARIAN_MCP_REQUIRE_AUTH` defaults on; write tools stay off unless `LLMLIBRARIAN_MCP_ENABLE_WRITE_TOOLS=true`). Call `list_silos` before trusting retrieval. Public Funnel exposure is not supported — [docs/MCP_TAILSCALE_FUNNEL.md](docs/MCP_TAILSCALE_FUNNEL.md).
 
 **Secrets:** do not commit API keys. Prefer `~/.config/llmLibrarian/.llmlibrarian.env` (mode `600`). Details in [docs/GUIDE.md](docs/GUIDE.md#configuration).
 
@@ -132,33 +172,32 @@ More examples: [docs/GUIDE.md](docs/GUIDE.md#asking-good-questions).
 ```bash
 pal ls --status
 llmli repair-ladder              # read-only diagnostics
-llmli repair <silo>              # wipe + re-index one silo if Chroma errors
+llmli repair <silo> --yes        # wipe + re-index one silo if Chroma errors (--dry-run to preview)
 ```
 
 If MCP and CLI both run, use **Chroma server mode** (one `chroma run`, everyone else HTTP) — [docs/CHROMA_AND_STACK.md](docs/CHROMA_AND_STACK.md).
 
 Watchers (`pal pull --watch`) keep silos fresh; `trigger_reindex` via MCP after big edits.
 
----
-
-## Local runtime (on-demand / `pc-stacks`)
-
-On TJ's Linux desktop this stack is **not** auto-started at login (~18 GB RAM when always-on). Use the host orchestrator:
+After a deploy, run the smoke test against the live MCP URL. It reads the bearer
+token from an env var (never printed) and exits non-zero unless `/healthz` is ok,
+an unauthenticated call gets 401, an authenticated `tools/list` succeeds, and an
+unscoped search returns chunks:
 
 ```bash
-pc-stacks up llmlibrarian    # chroma :8000 → MCP :8765/healthz → watch daemons
-pc-stacks down llmlibrarian
-pc-stacks status
-pc-stacks pin llmlibrarian   # keep warm through idle periods
+export LLMLI_SMOKE_TOKEN=...   # the server's bearer token
+uv run python scripts/smoke_deploy.py http://127.0.0.1:8765/mcp --query "overview"
 ```
 
-- **Orchestrator:** [`/home/tj/bin/pc-stacks`](/home/tj/bin/pc-stacks) — see [`/home/tj/bin/README.md`](/home/tj/bin/README.md) for all stacks.
-- **Systemd units** (`llmlibrarian-chroma`, `llmlibrarian-mcp`, `llmlibrarian-watch-*`) exist but are **disabled** at boot; `pc-stacks` starts them in order.
-- **Agents / MCP:** call `pc-stacks up llmlibrarian` before expecting MCP tools or `:8765` to respond.
-- **Idle shutdown:** `pc-stacks-idle.timer` stops warm stacks after 30 min session idle (unless pinned).
-- **Traceability:** PC Idle Quietdown plan (Cursor plans, Jul 2025).
+---
 
-Details: [docs/CHROMA_AND_STACK.md](docs/CHROMA_AND_STACK.md#local-runtime-on-demand--pc-stacks).
+## Background services
+
+On macOS, use `pal chroma`, `pal mcp`, and `pal daemon` to manage launchd services;
+the native app shows their status and exposes start/restart controls. For Linux
+systemd setup and the maintainer's optional `pc-stacks` wrapper, see
+[Chroma and stack setup](docs/CHROMA_AND_STACK.md). `pc-stacks` is host-specific,
+not a prerequisite shipped with this project.
 
 ---
 
@@ -167,9 +206,9 @@ Details: [docs/CHROMA_AND_STACK.md](docs/CHROMA_AND_STACK.md#local-runtime-on-de
 | Symptom | Try |
 |---------|-----|
 | Vague or empty answers | `pal inspect <silo>`; narrow with `--in`; reindex if stale (`pal ls --status`) |
-| `Error finding id` / Chroma weirdness | `llmli repair <silo>` |
+| `Error finding id` / Chroma weirdness | `llmli repair <silo> --yes` (or `--dry-run` first) |
 | MCP returns 0 chunks but silo has chunks | `health()` + `list_silos` — index/tool issue, not “no data” |
-| Scan PDFs with no text | OCR path depends on OS; see [docs/GUIDE.md](docs/GUIDE.md#troubleshooting) |
+| Images or scan PDFs have no extracted text | Install the OCR extra and an available backend; see [docs/GUIDE.md](docs/GUIDE.md#troubleshooting) |
 
 ---
 
