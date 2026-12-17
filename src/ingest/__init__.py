@@ -32,10 +32,18 @@ from constants import (
     DB_PATH,
     LLMLI_COLLECTION,
     LLMLI_IMAGE_COLLECTION,
-    CHUNK_SIZE,
-    CHUNK_OVERLAP,
     ADD_BATCH_SIZE,
     MAX_WORKERS,
+)
+from frontmatter import (
+    chroma_metadata_from_frontmatter,
+    compact_frontmatter_preamble,
+    parse_markdown_frontmatter,
+)
+from ingest.chunking import (
+    chunk_markdown,
+    chunk_text,
+    is_markdown_path,
 )
 
 from chroma_client import get_client, release as release_chroma_client, writer_client
@@ -46,8 +54,10 @@ except Exception:
 
 from embeddings import get_embedding_function, validate_embedding_dimension
 from image_embeddings import (
+    IMAGE_SUFFIXES,
     ensure_image_decoders_ready,
     ensure_image_embedding_adapter_ready,
+    image_backend_status,
     image_collection_name,
     image_embedding_backend_name,
 )
@@ -61,8 +71,6 @@ from file_registry import (
 )
 from load_config import load_config, get_archetype
 from style import bold, dim, label_style, success_style, warn_style, status_line, clear_status_line
-from state import get_silo_exclude_patterns
-
 # --- Default limits (overridden by config) ---
 DEFAULT_MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024  # 20 MB
 DEFAULT_MAX_DEPTH = 10
@@ -72,43 +80,18 @@ DEFAULT_MAX_EXTRACTED_BYTES_PER_ZIP = 50 * 1024 * 1024  # 50 MB
 # Default include/exclude for llmli add. First-class: text + code + pdf/docx + xlsx/pptx (no silent ignore).
 # Defined in scan_patterns so the watch daemons' lightweight scanner shares
 # exactly one copy; re-exported here for existing callers.
-from scan_patterns import ADD_DEFAULT_EXCLUDE, ADD_DEFAULT_INCLUDE, exclude_matches  # noqa: F401,E402
+from scan_patterns import (  # noqa: F401,E402
+    ADD_DEFAULT_EXCLUDE,
+    ADD_DEFAULT_INCLUDE,
+    exclude_matches,
+    merge_exclude_patterns,
+    normalize_patterns,
+)
+from exclude_enforcement import effective_excludes as _effective_add_excludes  # noqa: E402
 
-
-def _normalize_patterns(patterns: list[str] | tuple[str, ...] | None) -> list[str]:
-    """Return unique non-empty patterns in first-seen order."""
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in patterns or []:
-        pattern = str(raw).strip()
-        if not pattern or pattern in seen:
-            continue
-        seen.add(pattern)
-        out.append(pattern)
-    return out
-
-
-def _merge_exclude_patterns(*pattern_groups: list[str] | tuple[str, ...] | None) -> list[str]:
-    """Merge multiple exclude pattern lists while preserving order and removing duplicates."""
-    merged: list[str] = []
-    seen: set[str] = set()
-    for group in pattern_groups:
-        for pattern in _normalize_patterns(list(group) if isinstance(group, tuple) else group):
-            if pattern in seen:
-                continue
-            seen.add(pattern)
-            merged.append(pattern)
-    return merged
-
-
-def _effective_add_excludes(
-    db_path: str | Path,
-    silo_slug: str,
-    requested_excludes: list[str] | tuple[str, ...] | None = None,
-) -> list[str]:
-    """Return built-in excludes plus persisted silo excludes plus per-run overrides."""
-    saved = get_silo_exclude_patterns(db_path, silo_slug)
-    return _merge_exclude_patterns(ADD_DEFAULT_EXCLUDE, saved, requested_excludes)
+# Back-compat aliases for tests / callers that imported the private helpers.
+_normalize_patterns = normalize_patterns
+_merge_exclude_patterns = merge_exclude_patterns
 
 # Code-file extensions for language_stats (CODE_LANGUAGE pipeline). Excludes .md, .txt, .pdf, .docx.
 from doc_type_taxonomy import CODE_EXTENSIONS as ADD_CODE_EXTENSIONS, doc_type_bucket_for_extension
@@ -346,76 +329,6 @@ def is_safe_path(base: Path, path: str) -> bool:
         return False
 
 
-def _chunk_params() -> tuple[int, int]:
-    """(chunk_size, overlap) from env or defaults. Used so add/index can be tuned without code change."""
-    size = CHUNK_SIZE
-    overlap = CHUNK_OVERLAP
-    try:
-        if os.environ.get("LLMLIBRARIAN_CHUNK_SIZE"):
-            size = max(100, min(int(os.environ["LLMLIBRARIAN_CHUNK_SIZE"]), 4000))
-        if os.environ.get("LLMLIBRARIAN_CHUNK_OVERLAP"):
-            overlap = max(0, min(int(os.environ["LLMLIBRARIAN_CHUNK_OVERLAP"]), size // 2))
-    except (TypeError, ValueError):
-        pass
-    return (size, overlap)
-
-
-def chunk_text(text: str, size: int | None = None, overlap: int | None = None) -> list[tuple[str, int]]:
-    """Returns list of (chunk_text, line_start). line_start is 1-based approximate. Uses env LLMLIBRARIAN_CHUNK_* when size/overlap not passed."""
-    if size is None or overlap is None:
-        psize, poverlap = _chunk_params()
-        size = size if size is not None else psize
-        overlap = overlap if overlap is not None else poverlap
-    if not text.strip():
-        return []
-    lines = text.split("\n")
-    result: list[tuple[str, int]] = []
-    current: list[str] = []
-    current_len = 0
-    line_start = 1
-    for i, line in enumerate(lines):
-        line_num = i + 1
-        if len(line) > size:
-            if current:
-                result.append(("\n".join(current), line_start))
-                current = []
-                current_len = 0
-            n = len(line)
-            start = 0
-            while start < n:
-                end = min(start + size, n)
-                result.append((line[start:end], line_num))
-                if end >= n:
-                    break
-                next_start = end - overlap
-                if next_start <= start:
-                    next_start = start + 1
-                start = next_start
-            line_start = line_num + 1
-            continue
-        current.append(line)
-        current_len += len(line) + 1
-        if current_len >= size:
-            chunk = "\n".join(current)
-            result.append((chunk, line_start))
-            # overlap: keep last few lines
-            overlap_len = 0
-            overlap_lines: list[str] = []
-            for j in range(len(current) - 1, -1, -1):
-                overlap_lines.insert(0, current[j])
-                overlap_len += len(current[j]) + 1
-                if overlap_len >= overlap and j > 0:
-                    line_start = line_num - len(overlap_lines) + 1
-                    break
-            current = overlap_lines
-            current_len = overlap_len
-            if not current:
-                line_start = line_num + 1
-    if current:
-        result.append(("\n".join(current), line_start))
-    return result
-
-
 # --- Extraction (delegated to processors.py; wrappers kept for ZIP processing) ---
 from processors import (
     PDFProcessor,
@@ -580,6 +493,7 @@ def _chunk_metadata_only(
         "is_local": _is_local(source_path),
         "doc_type": "other",
         "content_extracted": 0,
+        "chunk_index": 0,
     }
     if file_hash:
         meta["file_hash"] = file_hash
@@ -677,27 +591,56 @@ def _chunks_from_content(
     content_extracted: bool = True,
     extra_meta: dict[str, Any] | None = None,
 ) -> list[ChunkTuple]:
-    """Build chunk list (id, doc, meta). doc_type from content (first 500 chars) overrides path when not 'other'."""
-    content_type = _doc_type_from_content(text[:CONTENT_SAMPLE_LEN], Path(source_path).suffix.lower())
+    """Build chunk list (id, doc, meta). doc_type from content (first 500 chars) overrides path when not 'other'.
+
+    Markdown paths: YAML frontmatter becomes Chroma metadata (scalars; lists flattened),
+    and the body is chunked as a single piece when small, else split on headings before
+    falling back to size-based chunking. Malformed frontmatter is ignored.
+    """
+    fm_meta: dict[str, Any] = {}
+    working = text
+    markdown = is_markdown_path(source_path)
+    if markdown:
+        raw_fm, body = parse_markdown_frontmatter(text)
+        fm_meta = chroma_metadata_from_frontmatter(raw_fm)
+        preamble = compact_frontmatter_preamble(fm_meta)
+        if preamble:
+            working = f"{preamble}\n\n{body}" if body.strip() else preamble
+        else:
+            working = body
+
+    sample_src = working if markdown else text
+    content_type = _doc_type_from_content(sample_src[:CONTENT_SAMPLE_LEN], Path(source_path).suffix.lower())
     doc_type = content_type if content_type != "other" else _doc_type_from_path(source_path)
 
     # Build line→section map from §SECTION: ...§ markers before chunking
     section_by_line: dict[int, str] = {}
     current_section = ""
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    for lineno, line in enumerate(working.splitlines(), start=1):
         m = _SECTION_MARKER_RE.match(line.strip())
         if m:
             current_section = m.group(1)
         section_by_line[lineno] = current_section
 
     # Strip markers from text so chunker sees clean content
-    clean_text = _SECTION_MARKER_RE.sub("", text)
-    chunks_with_lines = chunk_text(clean_text)
+    clean_text = _SECTION_MARKER_RE.sub("", working)
+    if markdown:
+        chunks_with_lines = chunk_markdown(clean_text)
+    else:
+        chunks_with_lines = chunk_text(clean_text)
 
     out: list[ChunkTuple] = []
     for i, (chunk, line_s) in enumerate(chunks_with_lines):
+        if prefix:
+            chunk = f"{prefix}{chunk}"
         cid = _stable_chunk_id(source_path, mtime, i)
         section = section_by_line.get(line_s, current_section if not section_by_line else "")
+        # Prefer an ATX heading line as section when markdown and no §SECTION marker.
+        if markdown and not section:
+            for line in chunk.splitlines():
+                if line.startswith("#"):
+                    section = line.lstrip("#").strip()
+                    break
         meta: dict = {
             "source": source_path,
             "source_path": source_path,
@@ -709,12 +652,16 @@ def _chunks_from_content(
             "doc_type": doc_type,
             "content_extracted": 1 if content_extracted else 0,
             "section": section,
+            "chunk_index": i,
         }
         if file_hash:
             meta["file_hash"] = file_hash
         if page is not None:
             meta["page"] = page
+        if fm_meta:
+            meta.update(fm_meta)
         if extra_meta:
+            # Pipeline extras win over frontmatter on key collision.
             meta.update(extra_meta)
         out.append((cid, chunk, meta))
     return out
@@ -784,6 +731,7 @@ def _chunks_from_image_result(
             "needs_vision_enrichment": bool(base_meta.get("needs_vision_enrichment")),
             "summary_status": base_meta.get("summary_status"),
             "chunk_hash": _chunk_hash(summary_text),
+            "chunk_index": 0,
         }
     )
     summary_meta = {k: v for k, v in summary_meta.items() if v is not None}
@@ -807,6 +755,7 @@ def _chunks_from_image_result(
                 "needs_vision_enrichment": bool(region.needs_vision_enrichment),
                 "summary_status": base_meta.get("summary_status"),
                 "chunk_hash": _chunk_hash(doc),
+                "chunk_index": idx,
             }
         )
         region_extra = dict(region.meta or {})
@@ -854,6 +803,8 @@ def _image_vector_from_chunks(
         "image_embedding_backend": image_embedding_backend_name(),
         "needs_vision_enrichment": meta.get("needs_vision_enrichment"),
         "summary_status": meta.get("summary_status"),
+        "chunk_index": meta.get("chunk_index"),
+        "chunk_hash": meta.get("chunk_hash"),
         "is_local": meta.get("is_local"),
     }
     vector_meta.update({field: meta.get(field) for field in PHOTO_METADATA_FIELDS})
@@ -903,6 +854,7 @@ def _chunks_from_csv_text(
             "is_local": _is_local(source_path),
             "doc_type": "other",
             "content_extracted": 1,
+            "chunk_index": len(out),
         }
         if file_hash:
             meta["file_hash"] = file_hash
@@ -1209,6 +1161,7 @@ def _chunks_from_pdf_pages(
                         meta["file_hash"] = file_hash
                     if page_extra_meta:
                         meta.update(page_extra_meta)
+                    meta["chunk_index"] = len(out)
                     out.append((chunk_id, doc, meta))
                 continue
         chunk_id = _stable_chunk_id(source_path, mtime, page_num)
@@ -1227,6 +1180,7 @@ def _chunks_from_pdf_pages(
             meta["file_hash"] = file_hash
         if page_extra_meta:
             meta.update(page_extra_meta)
+        meta["chunk_index"] = len(out)
         out.append((chunk_id, page_text, meta))
     return out
 
@@ -1874,7 +1828,17 @@ def _clone_chunks_from_existing_silo(
             continue
         cloned_meta = dict(meta)
         cloned_meta["silo"] = target_silo
-        chunk_id = str(meta.get("chunk_hash") or f"clone-{i}-{source_path}")
+        # chunk_hash is a content fingerprint (deliberately equal for repeated text
+        # such as a running header), not a unique chunk identity. Deriving the clone
+        # id from it collapses distinct same-text chunks onto one Chroma row. Rebuild
+        # the id the same way initial ingest does -- (source, mtime, position) -- so
+        # it is both unique per chunk and stable across repeated clone calls.
+        mtime = meta.get("mtime")
+        chunk_index = meta.get("chunk_index")
+        if mtime is not None and chunk_index is not None:
+            chunk_id = _stable_chunk_id(source_path, mtime, int(chunk_index))
+        else:
+            chunk_id = str(meta.get("chunk_hash") or f"clone-{i}-{source_path}")
         out.append((chunk_id, doc, cloned_meta))
     return out
 
@@ -2266,10 +2230,14 @@ def run_add(
     else:
         existing_slug = resolve_silo_by_path(db_path, path)
         silo_slug = existing_slug if existing_slug else slugify(display_name, str(path))
-    requested_excludes = _normalize_patterns(exclude_patterns)
-    saved_excludes = get_silo_exclude_patterns(db_path, silo_slug)
-    effective_excludes = _effective_add_excludes(db_path, silo_slug, requested_excludes)
-    persisted_excludes = _merge_exclude_patterns(saved_excludes, requested_excludes)
+    from exclude_enforcement import effective_excludes as _resolve_excludes
+    from exclude_enforcement import persistable_excludes
+
+    requested_excludes = normalize_patterns(exclude_patterns)
+    # Single choke point: defaults ∪ persisted ∪ requested. Empty requested
+    # never clears what the silo already stored.
+    effective_excludes = _resolve_excludes(db_path, silo_slug, requested_excludes)
+    persisted_excludes = persistable_excludes(db_path, silo_slug, requested_excludes)
     # Self-healing: if a previous ingest for this silo was interrupted mid-write,
     # force a full re-index so we don't end up with a partial state.
     from ingest_journal import check_pending
@@ -2832,12 +2800,16 @@ def run_add(
                 }
         chunks_count = len(all_chunks)
         total_files = files_indexed
+        # len(all_chunks) counts tuples built, not rows actually stored -- an id
+        # collision (e.g. two chunks upserting to the same key) silently writes
+        # fewer rows than that. Prefer the real post-write count so the registry
+        # tracks what Chroma actually holds instead of drifting out of sync with it.
+        try:
+            result = collection.get(where={"silo": silo_slug}, include=["metadatas"])
+            chunks_count = len(result.get("metadatas") or [])
+        except Exception:
+            pass
         if incremental:
-            try:
-                result = collection.get(where={"silo": silo_slug}, include=["metadatas"])
-                chunks_count = len(result.get("metadatas") or [])
-            except Exception:
-                pass
             try:
                 manifest = _read_file_manifest(db_path)
                 silo_manifest = (manifest.get("silos") or {}).get(silo_slug, {})
@@ -2856,7 +2828,8 @@ def run_add(
             display_name=display_name,
             language_stats=language_stats,
             image_vision_enabled=effective_image_vision_enabled,
-            exclude_patterns=effective_excludes if effective_excludes else None,
+            # Persist the merged effective set (never a replace that drops customs).
+            exclude_patterns=persisted_excludes if persisted_excludes else None,
         )
         set_last_failures(db_path, failures)
         # Hold the in-progress marker until the silo is actually queryable. Chroma
@@ -2901,14 +2874,38 @@ def run_add(
                 pass
         return (files_indexed, len(failures))
 
+    def _purge_exclude_violations_after_write() -> None:
+        # Run outside writer_client: purge opens its own write session.
+        try:
+            from exclude_enforcement import purge_exclude_violations
+
+            purge_result = purge_exclude_violations(
+                db_path, silo_slug, exclude_patterns=effective_excludes
+            )
+            purged_n = len(purge_result.get("purged") or [])
+            if purged_n and not quiet:
+                print(
+                    warn_style(
+                        no_color,
+                        f"Purged {purged_n} indexed file(s) that matched silo exclude patterns.",
+                    ),
+                    file=sys.stderr,
+                )
+        except Exception:
+            pass
+
     if get_chroma_client is not None:
         # Test/operator override: use the provided client factory directly (no flock).
         try:
-            return _run_add_chroma_phase(get_chroma_client(str(db_path)))
+            result = _run_add_chroma_phase(get_chroma_client(str(db_path)))
+            _purge_exclude_violations_after_write()
+            return result
         finally:
             release_chroma_client()
     with writer_client(str(Path(db_path).resolve())) as client:
-        return _run_add_chroma_phase(client)
+        result = _run_add_chroma_phase(client)
+    _purge_exclude_violations_after_write()
+    return result
 
 
 def _load_limits_config() -> tuple[int, int, int, int, int]:
@@ -3001,6 +2998,11 @@ def remove_single_file(
         pass
     p = Path(path).resolve()
     path_str = str(p)
+    # A removed file has nothing left to fail on, even if it never reached the
+    # manifest (the manifest-diff resolve only sees files that were indexed).
+    from activity_ledger import resolve_failures
+
+    resolve_failures(db_path, silo_slug, path_str)
 
     manifest = _read_file_manifest(db_path)
     silo_manifest = (manifest.get("silos") or {}).get(silo_slug, {})
@@ -3064,7 +3066,8 @@ def update_single_file(
 ) -> tuple[str, str]:
     """
     Index or update a single file within a silo. Returns (status, path).
-    status: updated|unchanged|removed|skipped|duplicate|error
+    status: updated|unchanged|removed|skipped|duplicate|error|unavailable
+    (``unavailable``: an image while the image backend is missing; parked by the caller.)
     """
     db_path = db_path or DB_PATH
     try:
@@ -3091,9 +3094,16 @@ def update_single_file(
         requested=image_vision_enabled,
     )
     effective_excludes = _effective_add_excludes(db_path, silo_slug, exclude_patterns)
+    # Choke point for single-file / watcher / MCP update_file: never index a
+    # path that matches persisted or default excludes.
     if not should_index(path_str, ADD_DEFAULT_INCLUDE, effective_excludes):
         return remove_single_file(p, db_path=db_path, silo_slug=silo_slug, update_counts=update_counts)
-    if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".heic", ".heif", ".tif", ".tiff"}:
+    if p.suffix.lower() in IMAGE_SUFFIXES:
+        # Parked, not failed: no manifest/lock work happens for an image while
+        # the backend is missing, and the caller re-queues once it returns.
+        # Runs before the "unchanged" check so already-indexed images park too.
+        if image_backend_status()["status"] != "ok":
+            return ("unavailable", path_str)
         try:
             if effective_image_vision_enabled:
                 ensure_vision_model_ready()

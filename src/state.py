@@ -154,8 +154,18 @@ def update_silo(
         if image_vision_enabled is not None:
             entry["image_vision_enabled"] = bool(image_vision_enabled)
         if exclude_patterns is not None:
-            cleaned = [str(p).strip() for p in exclude_patterns if str(p).strip()]
-            entry["exclude_patterns"] = cleaned
+            # Merge, never replace: an empty/partial write must not silently
+            # drop persisted custom excludes (watcher add_silo used to pass []).
+            from scan_patterns import merge_exclude_patterns, normalize_patterns
+
+            cleaned = normalize_patterns(exclude_patterns)
+            existing = entry.get("exclude_patterns")
+            existing_list = existing if isinstance(existing, list) else []
+            if cleaned:
+                entry["exclude_patterns"] = merge_exclude_patterns(existing_list, cleaned)
+            elif not existing_list:
+                entry["exclude_patterns"] = []
+            # else: cleaned is empty and existing is non-empty → keep existing
         reg[slug] = entry
         _write_registry(db_path, reg)
 
@@ -408,12 +418,19 @@ def failures_path(db_path: str | Path) -> Path:
     return _failures_path(db_path)
 
 
-def set_last_failures(db_path: str | Path, failures: list[dict[str, str]]) -> None:
-    """Save last add failures for 'log --last'."""
+def _write_failures_file(db_path: str | Path, failures: list[dict[str, str]]) -> None:
     path = _failures_path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(failures, f, indent=2)
+
+
+def set_last_failures(db_path: str | Path, failures: list[dict[str, str]]) -> None:
+    """Save last add failures for 'log --last'. Each one is an occurrence in the activity ledger."""
+    _write_failures_file(db_path, failures)
+    from activity_ledger import record_failures  # lazy: ledger imports state
+
+    record_failures(db_path, failures)
 
 
 def append_last_failures(
@@ -438,7 +455,11 @@ def append_last_failures(
     ordered = list(merged.values())
     if len(ordered) > max_entries:
         ordered = ordered[-max_entries:]
-    set_last_failures(db_path, ordered)
+    _write_failures_file(db_path, ordered)
+    from activity_ledger import record_failures
+
+    # Only the new entries occurred now; the merged history must not re-count.
+    record_failures(db_path, entries)
 
 
 def get_last_failures(db_path: str | Path) -> list[dict[str, str]]:

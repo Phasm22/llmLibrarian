@@ -25,6 +25,42 @@ from typing import Any
 
 # Empirically measured crossover on Apple M-series: MPS beats CPU at ~24+ texts per batch.
 _DEFAULT_MPS_THRESHOLD = 24
+QWEN3_MODEL = "Qwen/Qwen3-Embedding-0.6B"
+
+# Known Qwen3-Embedding variants and their output dimension. Keyed by size tag
+# because HF repo ids vary (owner prefix, casing); falls back to the 0.6B
+# default below for any variant not listed here.
+_QWEN3_EMBEDDING_DIMENSIONS = {"0.6b": 1024, "4b": 2560, "8b": 4096}
+# Sane ceilings so a stray huge query/doc doesn't blow up latency or memory.
+_QWEN3_QUERY_MAX_SEQ_LENGTH = 512
+_QWEN3_DOC_MAX_SEQ_LENGTH = 8192
+
+
+def _json_safe(value: Any) -> Any:
+    """Chroma JSON-serializes an embedding function's get_config() when a collection is
+    opened. Model kwargs can hold non-JSON objects (torch.bfloat16 on CUDA), which made
+    every query fail with "Type is not JSON serializable: torch.dtype". Keep the config
+    JSON-safe: a torch dtype becomes its name ("bfloat16"), which transformers also accepts
+    when Chroma rebuilds the function from config."""
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value).removeprefix("torch.")
+
+
+def _is_qwen3_embedding_model(model_name: str) -> bool:
+    return "qwen3-embedding" in model_name.lower()
+
+
+def _qwen3_expected_dimension(model_name: str) -> int:
+    lowered = model_name.lower()
+    for tag, dim in _QWEN3_EMBEDDING_DIMENSIONS.items():
+        if tag in lowered:
+            return dim
+    return _QWEN3_EMBEDDING_DIMENSIONS["0.6b"]
 
 # Cache sentence-transformer embedding functions across calls. Without this,
 # every ingest / update_file / remove_file call in a long-lived MCP server
@@ -127,6 +163,57 @@ def get_embedding_function(batch_size: int | None = None, device: str | None = N
                 # Explicit opt-in to ONNX MiniLM path; onnxruntime will automatically
                 # use CoreMLExecutionProvider on macOS when available.
                 ef: Any = embedding_functions.DefaultEmbeddingFunction()
+            elif _is_qwen3_embedding_model(model):
+                # Qwen retrieval is asymmetric: instruction on queries only.
+                # A per-instance cache avoids Chroma's model-name-only class cache
+                # retaining tensors after the idle reaper or sharing CPU/MPS models.
+                base_cls = embedding_functions.SentenceTransformerEmbeddingFunction
+
+                class Qwen3EmbeddingFunction(base_cls):
+                    expected_dimension = _qwen3_expected_dimension(model)
+
+                    def __init__(self) -> None:
+                        self.models = {}
+                        extra: dict[str, Any] = {}
+                        if resolved.startswith("cuda"):
+                            # bf16 halves memory and is the dtype Qwen3-Embedding
+                            # was trained/evaluated in; CPU/MPS stay fp32.
+                            import torch
+
+                            extra["model_kwargs"] = {"torch_dtype": torch.bfloat16}
+                        super().__init__(model_name=model, device=resolved, normalize_embeddings=True, **extra)
+                        self._seq_len_lock = threading.Lock()
+
+                    def _encode(self, input: Any, *, query: bool) -> Any:
+                        import numpy as np
+
+                        model_idle.touch()
+                        kwargs = {"convert_to_numpy": True, "normalize_embeddings": True}
+                        if encode_batch_size is not None:
+                            kwargs["batch_size"] = encode_batch_size
+                        if query:
+                            kwargs["prompt_name"] = "query"
+                        # Shared model instance: pin the seq-length cap for this
+                        # call's side (query vs. doc) and encode under the same
+                        # lock so a concurrent call for the other side can't
+                        # mutate it mid-encode.
+                        with self._seq_len_lock:
+                            self._model.max_seq_length = (
+                                _QWEN3_QUERY_MAX_SEQ_LENGTH if query else _QWEN3_DOC_MAX_SEQ_LENGTH
+                            )
+                            result = self._model.encode(list(input), **kwargs)
+                        return [np.asarray(row, dtype=np.float32) for row in result]
+
+                    def __call__(self, input: Any) -> Any:
+                        return self._encode(input, query=False)
+
+                    def get_config(self) -> dict[str, Any]:
+                        return _json_safe(super().get_config())
+
+                    def embed_query(self, input: Any) -> Any:
+                        return self._encode(input, query=True)
+
+                ef = Qwen3EmbeddingFunction()
             elif encode_batch_size is not None:
                 base_cls = embedding_functions.SentenceTransformerEmbeddingFunction
 
@@ -173,7 +260,9 @@ def validate_embedding_dimension(collection: Any, ef: Any) -> None:
     """
     try:
         existing_count = collection.count()
-    except Exception:
+    except Exception as exc:
+        if os.environ.get("LLMLIBRARIAN_EMBEDDING_MODEL", "").strip():
+            raise RuntimeError("Cannot validate configured embedding model against the collection") from exc
         return
     if not existing_count:
         return
@@ -184,13 +273,19 @@ def validate_embedding_dimension(collection: Any, ef: Any) -> None:
         if existing_embeddings is None or len(existing_embeddings) == 0:
             return
         existing_dim = len(existing_embeddings[0])
-    except Exception:
+    except Exception as exc:
+        if os.environ.get("LLMLIBRARIAN_EMBEDDING_MODEL", "").strip():
+            raise RuntimeError("Cannot validate configured embedding model against the collection") from exc
         return
 
     try:
-        probe = ef(["dimension probe"])
-        new_dim = len(probe[0])
-    except Exception:
+        new_dim = getattr(ef, "expected_dimension", None)
+        if new_dim is None:
+            probe = ef(["dimension probe"])
+            new_dim = len(probe[0])
+    except Exception as exc:
+        if os.environ.get("LLMLIBRARIAN_EMBEDDING_MODEL", "").strip():
+            raise RuntimeError("Cannot validate configured embedding model against the collection") from exc
         return
 
     if existing_dim and new_dim and existing_dim != new_dim:

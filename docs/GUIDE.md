@@ -32,6 +32,42 @@ Classic search matches strings. **Vector search** encodes meaning: “API redesi
 
 ---
 
+## macOS app: following a problem through to recovery
+
+Click a failing collection on Overview to open its **Problems**. Each group
+explains the next step and offers the relevant watcher log, pause/resume, and
+reindex controls. Expand a file for its full error and **Copy Error Details**.
+For an unavailable image model, inspect the log and fix the model or dependency
+before retrying. Pausing a watcher stops repeated attempts; resume it after the fix.
+Use **Load More** to inspect failures beyond the first 200 loaded rows.
+
+The **Jobs** toolbar button retains command output, outcomes, and retry actions
+for this app session. **Open Saved Logs** reaches full logs from previous
+sessions. A successful process exit is not a guarantee that all files indexed:
+unresolved failures and unconfirmed watcher startup are reported separately.
+
+For a missing folder, **Locate Folder** indexes a replacement while retaining
+the old index for review. Removing the old collection is a separate explicit
+action. Private collections currently require restoring the original folder
+path; the app will not create a shared replacement for a private index.
+
+**About llmLibrarian** shows the app's build time, commit, branch, local-change
+state, and source checkout. **Rebuild and Relaunch** updates the native app;
+Python services load code separately when they start. The About window's
+**Copy Build Details**, together with a failed job's log, identifies the code
+and operation involved in a report.
+
+Click a table column heading to sort; click it again to reverse the order.
+This works in Overview, Silos, Services, Searches, and Changes. Counts and dates
+sort by their values, and text filters keep the chosen sort order.
+
+To remove a collection, select it in **Silos** and use the trash button,
+**Remove Collection…** in its details, or the right-click menu. Confirmation
+shows the folder and chunk count. Removal deletes the index, bookmark, and
+watcher; original files stay on disk. Add the folder again to rebuild its index.
+Removal progress and errors appear in **Recent Jobs**; incomplete removal offers
+**Retry Removal…**, which asks for confirmation again.
+
 ## Cursor and MCP
 
 **What MCP does here:** exposes your index as **tools**, not as “the model already knows your life.”
@@ -47,26 +83,30 @@ The **host model** (Claude, etc.) reads chunk text and writes the answer. llmLib
 
 ### Small local models / Open WebUI
 
-Small-context models get a lite catalog (about 1.3 KB of tool schema instead of
-~10 KB):
+Small-context models get a lite catalog (about 4–6 KB of tool schema instead of
+~28 KB):
 
-1. `silo_roster()` — use only when you need an exact, machine-local silo slug.
-2. `retrieve_knowledge(query, silo, n_results=8, source=None)` — retrieve from that exact slug; eight compact evidence chunks by default (up to twelve); `source=` searches inside one file.
-3. `read_document(path)` — read a file a chunk came from.
-4. `ask_image(question, files=[...])` — look at the photos a result points to.
+1. `silo_roster()` — exact, machine-local silo slug (+ allow-listed private silos when configured).
+2. `retrieve_knowledge(query, silo, …)` — retrieve from that exact slug; optional frontmatter filters (`main_protein`, `category`, `course`, `tags`, servings, `max_total_time`, `section`, `doc_type`, `era`); `source=` searches inside one file.
+3. `find_files(...)` — filename / date-range listing (meals on a day, notes from last week).
+4. `read_document(path)` — read a file a chunk came from.
+5. `ask_image(question, files=[...])` — look at the photos a result points to.
 
 Two ways to serve it:
 
 - **Mounted beside the full endpoint (recommended).** Start the HTTP service with
   `LLMLIBRARIAN_MCP_LITE_PATH=/lite`; the lite catalog is then at `/lite/mcp` on
   the same port, sharing models and locks with the full endpoint the watchers
-  use. It reads no private silo unless `LLMLIBRARIAN_MCP_LITE_PRIVATE_READS=named`.
+  use. It reads no private silo unless `LLMLIBRARIAN_MCP_LITE_PRIVATE_READS=named`
+  and/or `LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW=slug1,slug2`.
 - **A separate process** with `LLMLIBRARIAN_MCP_PROFILE=lite` (costs a second
   server's memory).
 
 If `results_may_be_incomplete` is true, the index is being rebuilt; retry
 instead of treating an empty result as absence of evidence. If a response
 carries `recommended_action`, do that instead of rephrasing.
+
+Gap audit (before/after tables): [docs/plans/lite-mcp-gap-report.md](plans/lite-mcp-gap-report.md).
 
 **What crosses the network:** only what the tool returns (top chunks), plus normal chat context — not your entire disk. Provider training/memory policies are up to **Cursor/your API settings**, not this repo.
 
@@ -151,23 +191,47 @@ chmod 600 ~/.config/llmLibrarian/.llmlibrarian.env
 
 Or point systemd/MCP at repo `.env.mcp` via `LLMLI_MCP_ENV_FILE` / `LLMLIBRARIAN_ENV_FILE`.
 
+On the Mac configured for `gemma4:12b`, select the installed model explicitly:
+
+```bash
+LLMLIBRARIAN_MODEL=gemma4:12b pal ask --in Recipes "Suggest a vegetable soup"
+```
+
+The shared code default is `qwen3.5:9b`; an existing user environment file can
+override it with a different model. Check `ollama list` and choose a model that
+is installed on this host. Repository `.env` files are not loaded by default;
+`LLMLIBRARIAN_ENV_FILE=/path/to/.env` selects one explicitly. HTTP MCP reads its
+own `.env.mcp` through the service launcher and returns chunks without Ollama
+synthesis. Keep these local files and their backups out of Git.
+
 Common variables:
 
 | Variable | Purpose |
 |----------|---------|
 | `LLMLIBRARIAN_DB` | Index directory (default `./my_brain_db`) |
 | `LLMLIBRARIAN_CHROMA_HOST` / `PORT` | Server mode → `pal chroma start` |
-| `LLMLIBRARIAN_MODEL` | Ollama model for `pal ask` |
-| `LLMLIBRARIAN_RERANK=1` | Optional reranker on CLI ask path |
+| `LLMLIBRARIAN_MODEL` | Ollama model for `pal ask` (default `qwen3.5:9b`) |
+| `LLMLIBRARIAN_VISION_MODEL` | Vision-capable model used only when image vision is enabled (default `qwen3.5:9b`) |
+| `LLMLIBRARIAN_RERANK` | Cross-encoder rerank. On when installed; set `=0` to disable. HTTP MCP leaves it off until flipped. |
 
 ---
 
 ## Troubleshooting
 
 - **Low confidence / thin answers** — narrow silo, check `pal inspect`, reindex if files changed.
-- **`Error finding id`** — `llmli repair <silo>`.
+- **`Error finding id`** — `llmli repair <silo> --yes` (or `--dry-run` first).
 - **MCP + `pal pull` conflicts** — enable Chroma server mode; don’t use embedded writers while HTTP MCP holds the DB without server mode.
 - **Cloud-sync paths** — blocked by default; use `--allow-cloud` only if files are truly local copies.
+- **Images or scanned PDFs have no extracted text** — install the optional OCR
+  stack with `uv sync --extra ocr`. PaddleOCR and its CPU PaddlePaddle runtime
+  are included in that extra. The tesseract fallback uses the `tesseract`
+  executable on `PATH`, not a Python package. On a Debian/Ubuntu Linux host,
+  install it with `sudo apt install -y tesseract-ocr`; on macOS with Homebrew,
+  use `brew install tesseract`. Reindex affected files after adding a backend.
+  Every later `uv sync` must repeat all extras you want to retain—for example,
+  `uv sync --extra image --extra ocr` when both image search and OCR are in use.
+  OCR text extraction does not enable vision summaries; those remain opt-in via
+  `--image-vision` and `LLMLIBRARIAN_VISION_MODEL`.
 
 ---
 

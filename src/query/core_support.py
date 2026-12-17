@@ -223,7 +223,8 @@ def _safe_query(
         warning = (
             f"Silo '{silo_slug}' has a ChromaDB index inconsistency ({type(exc).__name__}: {exc}). "
             "Results were retrieved globally and filtered to this silo in Python. "
-            "Fix: run `llmli repair <silo>` or `llmli add --full <folder>` to re-index."
+            "Fix: run `llmli repair <silo> --yes` or `llmli add --full <folder> --yes` "
+            "(preview with `--dry-run` first)."
         )
         print(f"[llmli WARNING] {warning}", file=sys.stderr)
         if db_path:
@@ -956,7 +957,7 @@ def _llm_summarize_structure(
                     ),
                 },
             ],
-            keep_alive=0,
+            keep_alive=_qc().query_keep_alive(),
             options={"temperature": 0, "seed": 42},
         )
         text = ((resp.get("message") or {}).get("content") or "").strip()
@@ -1009,7 +1010,7 @@ def _repair_direct_address_answer(
                 {"role": "system", "content": repair_system_prompt},
                 {"role": "user", "content": repair_user_prompt},
             ],
-            keep_alive=0,
+            keep_alive=_qc().query_keep_alive(),
             options={"temperature": 0, "seed": 42},
         )
         repaired = ((response.get("message") or {}).get("content") or "").strip()

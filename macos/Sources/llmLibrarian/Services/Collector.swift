@@ -3,7 +3,8 @@ import Foundation
 /// Gathers everything the UI shows. Runs off the main actor; pure functions over
 /// files, launchctl, ps, and two local HTTP endpoints. No Python is started.
 enum Collector {
-    static func collect(config: PalConfig) async -> Snapshot {
+    static func collect(config: PalConfig, window: ActivityWindow = .week) async -> Snapshot {
+        if SampleLibrary.enabled { return SampleLibrary.snapshot(window: window) }
         var snap = Snapshot()
         let (silos, regErr) = readSilos(config)
         snap.silos = silos
@@ -31,7 +32,9 @@ enum Collector {
                          subtitle: config.mcpURL,
                          logName: "llmlibrarian-mcp.stderr.log",
                          probeOK: mcp.map(\.ok),
-                         probeDetail: mcp.map { "/healthz OK · v\($0.version ?? "?")" } ?? "/healthz not responding",
+                         probeDetail: mcp.map { h in
+                             "/healthz OK · v\(h.version ?? "?")" + (h.litePath.map { " · lite at \($0)" } ?? "")
+                         } ?? "/healthz not responding",
                          jobs: jobs, plists: plists, config: config),
         ]
 
@@ -55,6 +58,7 @@ enum Collector {
                                  probeOK: nil, probeDetail: nil,
                                  jobs: jobs, plists: plists, config: config)
             s.siloSlug = slug
+            s.recentChanges = WatchActivity.recentChanges(logPath: s.logPath, limit: 4)
             if let lock = locks[slug] {
                 // Lock claims a pid that is not the one launchd is running → stale.
                 if let jobPid = s.pid, lock.pid != jobPid { s.lockStale = true }
@@ -64,10 +68,37 @@ enum Collector {
         }
 
         snap.queries = readQueries(config, limit: 100)
+        snap.activity = ActivityLedger.summary(dbPath: config.dbPath, window: window)
+        snap.activityUnreadable = snap.activity == nil
+            && FileManager.default.fileExists(atPath: ActivityLedger.path(dbPath: config.dbPath))
         snap.unindexedBookmarks = readBookmarks(config).filter { path in
             !silos.contains { $0.path == path }
         }
         return snap
+    }
+
+    /// Rows behind one Overview number; read only while the Activity page shows them.
+    static func activityDetail(config: PalConfig, request r: ActivityDetailRequest) -> ActivityDetail {
+        if SampleLibrary.enabled { return SampleLibrary.detail(r) }
+        let db = config.dbPath
+        var d = ActivityDetail()
+        switch r.tab {
+        case .searches:
+            let rows = ActivityLedger.searches(dbPath: db, window: r.window, silo: r.silo, noSourceOnly: r.noSourceOnly)
+            d.available = rows != nil
+            d.searches = rows ?? []
+            d.documents = ActivityLedger.documents(dbPath: db, window: r.window, silo: r.silo, limit: 8) ?? []
+            d.clients = ActivityLedger.clients(dbPath: db, window: r.window) ?? []
+        case .changes:
+            let rows = ActivityLedger.changes(dbPath: db, window: r.window, silo: r.silo)
+            d.available = rows != nil
+            d.changes = rows ?? []
+        case .problems:
+            let rows = ActivityLedger.failures(dbPath: db, silo: r.silo, limit: r.failureLimit)
+            d.available = rows != nil
+            d.failures = rows ?? []
+        }
+        return d
     }
 
     // MARK: silos
@@ -152,10 +183,28 @@ enum Collector {
     static func probeMCP(_ config: PalConfig) async -> MCPHealth? {
         guard let data = await fetch(config.mcpHealthURL),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        return MCPHealth(ok: (obj["ok"] as? Bool) ?? false,
-                         version: obj["version"] as? String,
-                         startedAt: Dates.parse(obj["started_at"] as? String),
-                         dbPath: obj["db_path"] as? String)
+        var health = MCPHealth(ok: (obj["ok"] as? Bool) ?? false,
+                               version: obj["version"] as? String,
+                               startedAt: Dates.parse(obj["started_at"] as? String),
+                               dbPath: obj["db_path"] as? String,
+                               litePath: obj["lite_path"] as? String)
+        // A server started before /healthz reported lite_path: ask the mount itself.
+        if health.litePath == nil, let path = config.mcpLitePath,
+           let url = URL(string: config.mcpURL(path: path)), await isRouted(url) {
+            health.litePath = path
+        }
+        return health
+    }
+
+    /// True when the server routes `url` at all. A GET on an MCP endpoint is
+    /// refused (405/406) rather than served, so only 404 means "not mounted".
+    static func isRouted(_ url: URL) async -> Bool {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 2.5
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        guard let (_, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse else { return false }
+        return http.statusCode != 404
     }
 
     static func probeChroma(_ config: PalConfig) async -> Bool? {
@@ -192,6 +241,22 @@ enum Collector {
                 if let d = errors as? [String: Any] { return !d.isEmpty }
                 return errors != nil && !(errors is NSNull)
             }()
+            let client: QueryClient? = (obj["client"] as? [String: Any]).map { c in
+                QueryClient(
+                    label: (c["label"] as? String) ?? "Unknown",
+                    name: c["client_name"] as? String,
+                    version: c["client_version"] as? String,
+                    app: c["app"] as? String,
+                    pid: (c["pid"] as? Int) ?? (c["server_pid"] as? Int),
+                    transport: c["transport"] as? String,
+                    endpoint: c["endpoint"] as? String,
+                    session: c["session"] as? String,
+                    entrypoint: c["entrypoint"] as? String,
+                    agent: c["agent"] as? String,
+                    userAgent: c["user_agent"] as? String,
+                    tag: c["tag"] as? String
+                )
+            }
             out.append(QueryRecord(
                 id: i,
                 timestamp: Dates.parse(obj["ts"] as? String),
@@ -201,7 +266,8 @@ enum Collector {
                 chunks: (result["chunks"] as? Int) ?? 0,
                 sources: sources,
                 truncated: (result["truncated"] as? Bool) ?? false,
-                errored: errored
+                errored: errored,
+                client: client
             ))
         }
         return out.reversed()

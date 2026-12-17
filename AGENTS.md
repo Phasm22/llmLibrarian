@@ -29,7 +29,7 @@ Do not use outdated names like `retrieve` / `retrieve_bulk`. Current surface:
 | `query_personal_knowledge` | Primary retrieval → chunks (no LLM in MCP) |
 | `multi_query_knowledge` | Parallel queries, merged chunks |
 | `explain_retrieval` | Debug hybrid/vector signals |
-| `recent_queries` | Audit past queries: text, silo scope, per-source-file chunk breakdown |
+| `recent_queries` | Audit past queries: text, silo scope, per-source-file chunk breakdown, and the calling client (`client=` filters by label/app/session) |
 | `find_files` | Manifest-only path/date search |
 | `read_document` | Read one indexed file in order, paged (`next_start_chunk`); index-only, never disk |
 | `ask_image` | Re-read photos with the local vision model; `files=[...]` (≤4) in one call, or none to use the best matches |
@@ -56,7 +56,8 @@ read them before reporting an absence. For a private corpus, prefer telling the
 user to run `pal ask --in <slug>` over pulling values into a cloud context.
 The tax ledger obeys the same rule (`tax.ledger.load_tax_ledger_rows`). An
 endpoint started with `LLMLIBRARIAN_MCP_PRIVATE_READS=none` refuses private
-silos even by exact slug and lists only a count; writes are unaffected.
+silos even by exact slug and lists only a count, unless
+`LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW` names specific slugs; writes are unaffected.
 
 **Empty results name a next step.** Every MCP retrieval response with no chunks
 carries `recommended_action {tool, args, reason}`; follow it rather than
@@ -119,15 +120,22 @@ With MCP + watchers: prefer server mode; writes via `add_silo` / `trigger_reinde
 ```bash
 pal ask --in <silo> "question"
 pal ask --unified "question"
+# Agent/shell retrieve (no Ollama): llmli query / pal query — see docs/cli-for-agents.md
+llmli --json ls
+llmli query --in <silo> "question"
+llmli schema   # self-describing CLI surface
 ```
 
 ### Diagnose
 
 ```bash
 pal ls --status
+pal activity --window 7d   # what changed / was searched / needs attention (private silos: counts only)
 pal inspect <silo> --top 20
+llmli status --json
 llmli repair-ladder
 llmli rehydrate --dry-run
+llmli --version   # commit + install path (stale global installs)
 ```
 
 ### Test
@@ -136,6 +144,8 @@ llmli rehydrate --dry-run
 uv run pytest -q tests/unit tests/contract
 ```
 
+**Agent CLI contract:** [docs/cli-for-agents.md](docs/cli-for-agents.md) — `--json`, confirm/`--dry-run`, MCP-parity `query`/`multi-query`/`read`/`find`, busy exit `3`.
+
 ## Command notes
 
 - `pal` — operator CLI (pull, ask, ls, daemon, chroma service).
@@ -143,7 +153,8 @@ uv run pytest -q tests/unit tests/contract
 - `pal sync` — refresh dev self-silo `__self__` when needed.
 - **After `mcp_server.py` / `src/` changes: `pc-stacks redeploy llmlibrarian`.** systemd services keep serving the code they imported at startup — a process from last week outlives every fix since. `redeploy` restarts MCP + watchers (leaving `chroma run` up) and prints each unit's start time so you can confirm the running process is the one you just changed.
 - **Claude Desktop MCP (.mcpb):** after `mcp_server.py` changes, `pal extension pack` when `LLMLIBRARIAN_MCP_PACK_CMD` is set. `pal ls --status` / `pal sync` warn on stale pack hash.
-- **stdio MCP: one exception, and it is not free.** The *plugin* ships no stdio entry — every client (Desktop, phone via Funnel) reaches the one HTTP server, because a stdio entry spawns a server per client and makes bugs unreproducible across sessions. The exception is this repo's root `.mcp.json`, which is stdio on purpose so a checkout opened in Claude Code can drive its own copy of the code under edit. That is tolerable only because it sets `LLMLIBRARIAN_CHROMA_HOST`/`PORT`: those processes are HTTP clients of the single `chroma run`, never second embedded writers. Drop those two variables and this is the corruption case.
+- **HTTP MCP auth fails closed.** `LLMLIBRARIAN_MCP_REQUIRE_AUTH` defaults to `true`; the process refuses to start HTTP MCP without `LLMLIBRARIAN_MCP_AUTH_TOKEN(S)`. `/healthz` stays open. Write tools are off unless `LLMLIBRARIAN_MCP_ENABLE_WRITE_TOOLS=true` **and** the caller token has the `write` scope. Bind defaults to `127.0.0.1`; public Funnel exposure is not supported. See `.env.mcp.example` and [docs/MCP_TAILSCALE_FUNNEL.md](docs/MCP_TAILSCALE_FUNNEL.md).
+- **stdio MCP: one exception, and it is not free.** The *plugin* ships no stdio entry — every client reaches the one HTTP server, because a stdio entry spawns a server per client and makes bugs unreproducible across sessions. The exception is this repo's root `.mcp.json`, which is stdio on purpose so a checkout opened in Claude Code can drive its own copy of the code under edit. That is tolerable only because it sets `LLMLIBRARIAN_CHROMA_HOST`/`PORT`: those processes are HTTP clients of the single `chroma run`, never second embedded writers. Drop those two variables and this is the corruption case.
   - The cost is real: on a dev machine those processes accumulate — nine live `llmLibrarian-mcp:stdio` processes were counted on the Mac at one point, one per session ever opened. Run `mcp_runtime_status` to see what is actually alive before concluding a fix did not take; a stale stdio server serves the code it imported at startup.
   - `.mcp.json` must stay **machine-portable**. It previously hardcoded `/home/tj/Desktop/llmLibrarian`, so every Mac session failed with `ENOENT` on a path that only exists on the Linux box. Paths in it go through `${LLMLIBRARIAN_HOME:-.}` / `${LLMLIBRARIAN_DB:-./my_brain_db}`; never commit an absolute home directory.
 - `pal ask in <silo> "..."` → normalized to `--in`.

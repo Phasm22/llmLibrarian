@@ -16,7 +16,7 @@ llmLibrarian indexes **folders you choose** into a local vector store and answer
 
 ```bash
 uv venv && source .venv/bin/activate && uv sync
-ollama pull llama3.2:latest   # DEFAULT_MODEL; only needed for `pal ask` / `llmli ask`
+ollama pull qwen3.5:9b        # default for local ask and opt-in image vision
 ```
 
 ```bash
@@ -24,9 +24,9 @@ ollama pull llama3.2:latest   # DEFAULT_MODEL; only needed for `pal ask` / `llml
 llmli add <folder>
 llmli ask --in <silo> "query"
 llmli ls                       # Scope column marks private silos
-llmli private <silo> [--off]   # exclude a silo from unscoped retrieval
+llmli private <silo> --yes [--off]   # exclude a silo from unscoped retrieval (--yes required)
 llmli inspect <silo>
-llmli repair <silo>
+llmli repair <silo> --yes            # wipe + re-index; --dry-run to preview
 llmli repair-ladder
 llmli rehydrate [--dry-run]
 llmli capabilities
@@ -35,8 +35,9 @@ llmli capabilities
 pal pull <folder>              # --watch for daemon
 pal ask --in <silo> "query"
 pal ls --status
-pal private <silo> [--off]     # same flag, operator-side
+pal private <silo> --yes [--off]  # same flag, operator-side (--yes required)
 pal queries                    # audit past MCP queries (--grep/--silo/--since/--summary)
+pal activity [--window 7d]     # library changes, use, attention; `pal activity backfill` imports past searches
 pal chroma install|start|stop|status|logs|uninstall
 pal mcp install|start|stop|status|logs|uninstall
 pal daemon install|sync|logs|prune-logs|uninstall
@@ -64,7 +65,9 @@ macos/build.sh --install       # builds macos/build/llmLibrarian.app and replace
 
 **MCP tools:** `session_context`, `mcp_runtime_status`, `query_personal_knowledge`, `multi_query_knowledge`, `read_document`, `ask_image`, `recent_queries`, `list_silos`, `add_silo`, `set_silo_privacy`, `trigger_reindex`, `repair_silo`, `health`, … — see [AGENTS.md](AGENTS.md). Response-shaping rules for small models (empty-result `recommended_action`, slim chunks, repeat coalescing): [docs/plans/mcp-small-model-contract.md](docs/plans/mcp-small-model-contract.md).
 
-**Query audit:** every MCP query appends query text + params + per-source-file chunk breakdown to `~/.pal/logs/query-audit.jsonl` (`src/query_audit.py`; disable with `LLMLIBRARIAN_QUERY_AUDIT=0`). Read it via `pal queries` or the `recent_queries` MCP tool. Separate from `usage.log`, which stays a text-free metrics feed for the Argus dashboard.
+**Query audit:** every MCP query appends query text + params + per-source-file chunk breakdown to `~/.pal/logs/query-audit.jsonl` (`src/query_audit.py`; disable with `LLMLIBRARIAN_QUERY_AUDIT=0`). Each record carries a `client` block naming who asked (`src/query_attribution.py`): stdio servers record the parent app, MCP `clientInfo`, and the Claude Code session id they inherit (`CLAUDE_CODE_SESSION_ID`, whitelisted env only); the stateless HTTP server maps the loopback peer port to its app via `lsof` and reuses the `clientInfo` from that process's last `initialize`. An HTTP client can self-label with `?client=<name>` in its URL or an `X-LLMLI-Client` header. Read it via `pal queries [--client …]` or the `recent_queries` MCP tool. Separate from `usage.log`, which stays a text-free metrics feed for the Argus dashboard.
+
+**Activity ledger:** `src/activity_ledger.py` writes `<LLMLIBRARIAN_DB>/llmli_activity.sqlite3` — file add/update/remove diffed from every manifest write, grouped ingest failures, and one row per search with the unique files it surfaced. It backs `pal activity` (Today / 7d / 30d with previous-period comparison; `--detail` for the rows behind a number) and the macOS Overview, both reading the same `activity_*_v1` SQL views. Repair/rehydrate writes are tagged and excluded from "changes"; private silos show counts only unless named. Contract: [docs/TECH.md](docs/TECH.md#activity-ledger).
 
 **Data flow:**
 
@@ -78,10 +81,12 @@ macos/build.sh --install       # builds macos/build/llmLibrarian.app and replace
 |----------|------|
 | `LLMLIBRARIAN_DB` | Persist path |
 | `LLMLIBRARIAN_CHROMA_HOST` / `PORT` | HTTP to `chroma run` |
-| `LLMLIBRARIAN_MODEL` | Ollama model for ask |
-| `LLMLIBRARIAN_RERANK=1` | Cross-encoder rerank (CLI ask) |
+| `LLMLIBRARIAN_MODEL` | Ollama model for ask (default `qwen3.5:9b`) |
+| `LLMLIBRARIAN_VISION_MODEL` | Vision-capable Ollama model used when image vision is enabled (default `qwen3.5:9b`) |
+| `LLMLIBRARIAN_RERANK` | Cross-encoder rerank. On when `sentence-transformers` imports; set `=0` to disable. Ask uses it; the HTTP server ships with `=0` in `.env.mcp`. |
 | `LLMLIBRARIAN_EXIT_ON_STALE_GENERATION` | MCP embedded reader restart (default on in mcp_server) |
-| `LLMLIBRARIAN_MCP_PRIVATE_READS` | `named` (default) or `none`: read tools never open a private silo; rosters show a count |
+| `LLMLIBRARIAN_MCP_PRIVATE_READS` | `named` (default) or `none`: when `none`, read tools refuse private silos unless allow-listed; rosters hide unreadable private rows |
+| `LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW` | Comma-separated private slugs readable (and listable) on both full and lite endpoints |
 | `LLMLIBRARIAN_MCP_LITE_PATH` | e.g. `/lite`: serve the lite catalog beside the full one in the same HTTP process |
 | `LLMLIBRARIAN_MCP_LITE_PRIVATE_READS` | Read policy for that lite mount (default `none`) |
 | `LLMLIBRARIAN_MCP_RESULT_CACHE_SECONDS` | Coalesce identical retrieval calls (default 30; 0 disables) |
@@ -133,7 +138,7 @@ follows the same rule at its one reader, `load_tax_ledger_rows`. For an endpoint
 that should never open a private silo (Open-WebUI), start it with
 `LLMLIBRARIAN_MCP_PRIVATE_READS=none` or serve it through the lite mount.
 
-Set it with `llmli private <slug>` / `pal private <slug>`, the `set_silo_privacy`
+Set it with `llmli private <slug> --yes` / `pal private <slug> --yes`, the `set_silo_privacy`
 MCP tool, `add_silo(private=True)`, or the lock toggle in the macOS app. Clearing
 the flag is the direction that widens exposure, so CLI, MCP, and UI all require
 an explicit confirmation for `--off`.

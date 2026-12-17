@@ -180,6 +180,11 @@ def _env_for_service(env: dict[str, str] | None = None) -> dict[str, str]:
         "LLMLIBRARIAN_CHROMA_HOST",
         "LLMLIBRARIAN_CHROMA_PORT",
         "LLMLIBRARIAN_CHROMA_SSL",
+        # Watchers must write the same vector space as the foreground/MCP client.
+        "LLMLIBRARIAN_EMBEDDING",
+        "LLMLIBRARIAN_EMBEDDING_MODEL",
+        "LLMLIBRARIAN_EMBEDDING_DEVICE",
+        "LLMLIBRARIAN_EMBEDDING_BATCH_SIZE",
         # Without these the watcher re-ingests a changed photo with no location,
         # silently stripping the place name a foreground `llmli add` resolved.
         "LLMLIBRARIAN_REVERSE_GEOCODE",
@@ -283,6 +288,20 @@ def render_systemd_unit(
         "Restart=on-failure",
         f"RestartSec={int(restart_sec)}",
         "LimitNOFILE=8192",
+        # A watcher carries ~440 MB of private memory and idles almost always.
+        # Measured 2026-12-16: that is import cost, present ~37 s after startup
+        # and before any ingest -- not an ingest ratchet -- so these caps bound
+        # it rather than remove it. MemorySwapMax is the one that matters:
+        # without a swap cap the footprint drains quietly into swap instead of
+        # tripping anything (three watchers held 1.3 GB of swap for a 65 MB
+        # resident set after 12 days). The in-process memory guard
+        # (LLMLIBRARIAN_WATCH_RESTART_ABOVE_MB) is the gentle path; this is the
+        # backstop. The hard cap stays generous so that turning image vision on
+        # for a silo -- which also loads OpenCLIP, ~600 MB -- cannot start an
+        # OOM-restart loop mid-ingest.
+        "MemoryHigh=1536M",
+        "MemoryMax=3G",
+        "MemorySwapMax=512M",
         f"StandardOutput=append:{job.log_path}",
         f"StandardError=append:{stderr_path or job.log_path}",
         "",
