@@ -95,6 +95,7 @@ def unload_models() -> int:
 
 _DEFAULT_RESTART_ABOVE_MB = 3072.0
 _DEFAULT_WATCH_RESTART_ABOVE_MB = 600.0
+_DEFAULT_WATCH_MIN_UPTIME_SECONDS = 1800.0
 _DEFAULT_MIN_UPTIME_SECONDS = 3600.0
 _STARTED = time.monotonic()
 RESTART_EXIT_CODE = 75  # EX_TEMPFAIL: non-zero, so systemd's Restart=on-failure brings the server back
@@ -112,6 +113,22 @@ def restart_above_bytes() -> float:
     except ValueError:
         mb = _DEFAULT_RESTART_ABOVE_MB
     return max(mb, 0.0) * 1024 * 1024
+
+
+def watch_restart_min_uptime_seconds() -> float:
+    """Floor on a watch daemon's uptime before the memory guard may restart it.
+
+    LLMLIBRARIAN_WATCH_RESTART_MIN_UPTIME_SECONDS, default 1800. Restarting a
+    watcher is cheap (it re-reconciles against the manifest on start), but the
+    generated unit carries StartLimitBurst=3 / StartLimitIntervalSec=300, so
+    restarts must stay far rarer than that.
+    """
+    raw = os.environ.get("LLMLIBRARIAN_WATCH_RESTART_MIN_UPTIME_SECONDS", "").strip()
+    try:
+        secs = float(raw) if raw else _DEFAULT_WATCH_MIN_UPTIME_SECONDS
+    except ValueError:
+        secs = _DEFAULT_WATCH_MIN_UPTIME_SECONDS
+    return max(secs, 0.0)
 
 
 def watch_restart_above_bytes() -> float:

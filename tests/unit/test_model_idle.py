@@ -198,3 +198,12 @@ def test_memory_guard_uses_injected_budget(monkeypatch):
 
 def test_memory_guard_disabled_by_zero_budget():
     assert model_idle.start_memory_guard(budget=lambda: 0.0) is None
+
+
+def test_watch_min_uptime_env(monkeypatch):
+    monkeypatch.delenv("LLMLIBRARIAN_WATCH_RESTART_MIN_UPTIME_SECONDS", raising=False)
+    assert model_idle.watch_restart_min_uptime_seconds() == 1800.0
+    monkeypatch.setenv("LLMLIBRARIAN_WATCH_RESTART_MIN_UPTIME_SECONDS", "30")
+    assert model_idle.watch_restart_min_uptime_seconds() == 30.0
+    monkeypatch.setenv("LLMLIBRARIAN_WATCH_RESTART_MIN_UPTIME_SECONDS", "junk")
+    assert model_idle.watch_restart_min_uptime_seconds() == 1800.0

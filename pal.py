@@ -169,12 +169,6 @@ WATCH_PROCESS_ENV: dict[str, str] = {
     "LLMLIBRARIAN_RERANK": "0",
 }
 
-# Floor on a watch daemon's uptime before the memory guard may restart it.
-# Restarting is cheap (the watcher re-reconciles on start) but the generated
-# unit carries StartLimitBurst=3 / StartLimitIntervalSec=300, so keep restarts
-# far rarer than that.
-WATCH_RESTART_MIN_UPTIME_SECONDS = 1800.0
-
 
 def _ensure_pal_home() -> None:
     PAL_HOME.mkdir(parents=True, exist_ok=True)
@@ -2388,6 +2382,7 @@ class SiloWatcher:
             start_idle_reaper,
             start_memory_guard,
             watch_restart_above_bytes,
+            watch_restart_min_uptime_seconds,
         )
 
         _watch_busy = lambda: bool(self._queue) or bool(self._parked)
@@ -2396,7 +2391,7 @@ class SiloWatcher:
             is_busy=_watch_busy,
             stop=self._stop,
             budget=watch_restart_above_bytes,
-            min_uptime=WATCH_RESTART_MIN_UPTIME_SECONDS,
+            min_uptime=watch_restart_min_uptime_seconds(),
         )
         from watch_telemetry import EVENT_WATCH_START, emit_watch_event
 
