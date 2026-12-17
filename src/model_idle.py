@@ -94,6 +94,7 @@ def unload_models() -> int:
 
 
 _DEFAULT_RESTART_ABOVE_MB = 3072.0
+_DEFAULT_WATCH_RESTART_ABOVE_MB = 600.0
 _DEFAULT_MIN_UPTIME_SECONDS = 3600.0
 _STARTED = time.monotonic()
 RESTART_EXIT_CODE = 75  # EX_TEMPFAIL: non-zero, so systemd's Restart=on-failure brings the server back
@@ -110,6 +111,24 @@ def restart_above_bytes() -> float:
         mb = float(raw) if raw else _DEFAULT_RESTART_ABOVE_MB
     except ValueError:
         mb = _DEFAULT_RESTART_ABOVE_MB
+    return max(mb, 0.0) * 1024 * 1024
+
+
+def watch_restart_above_bytes() -> float:
+    """Idle footprint above which a watch daemon restarts itself; 0 disables.
+
+    LLMLIBRARIAN_WATCH_RESTART_ABOVE_MB, default 600. A watcher is idle almost
+    always, but one ingest loads the Qwen3 embedder and a CUDA context and
+    ``unload_models`` cannot hand that back to the OS, so the process ratchets
+    up and the kernel quietly swaps it out (three watchers held 1.3 GB of swap
+    for 65 MB of working set, 2026-12-16). Restarting an idle watcher is cheap:
+    it re-reconciles against the manifest on start.
+    """
+    raw = os.environ.get("LLMLIBRARIAN_WATCH_RESTART_ABOVE_MB", "").strip()
+    try:
+        mb = float(raw) if raw else _DEFAULT_WATCH_RESTART_ABOVE_MB
+    except ValueError:
+        mb = _DEFAULT_WATCH_RESTART_ABOVE_MB
     return max(mb, 0.0) * 1024 * 1024
 
 
@@ -137,6 +156,7 @@ def start_memory_guard(
     footprint: Callable[[], int] = footprint_bytes,
     poll: float = 60.0,
     min_uptime: float | None = None,
+    budget: Callable[[], float] = restart_above_bytes,
 ) -> threading.Thread | None:
     """Restart the server when it sits idle above its memory budget.
 
@@ -162,7 +182,7 @@ def start_memory_guard(
             min_uptime = float(os.environ.get("LLMLIBRARIAN_MCP_RESTART_MIN_UPTIME_SECONDS", "") or _DEFAULT_MIN_UPTIME_SECONDS)
         except ValueError:
             min_uptime = _DEFAULT_MIN_UPTIME_SECONDS
-    if restart_above_bytes() <= 0:
+    if budget() <= 0:
         return None
     limit = idle_timeout_seconds() if idle_after is None else idle_after
     if limit <= 0:
@@ -182,13 +202,13 @@ def start_memory_guard(
             try:
                 if is_busy():
                     continue
-                used, budget = footprint(), restart_above_bytes()
+                used, limit_bytes = footprint(), budget()
             except Exception:
                 _logger.exception("memory guard check failed")
                 continue
-            if budget > 0 and used > budget:
+            if limit_bytes > 0 and used > limit_bytes:
                 _logger.warning("idle footprint %.0f MB exceeds %.0f MB; restarting to return memory",
-                                used / 2**20, budget / 2**20)
+                                used / 2**20, limit_bytes / 2**20)
                 (restart or _restart_process)()
                 return
 

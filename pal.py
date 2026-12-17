@@ -158,6 +158,23 @@ from pal_registry import read_pal_registry, write_pal_registry
 
 import jobs_runtime as jobsrt
 
+# Env every `pull --watch` daemon runs under. Quiet logs, and no cross-encoder
+# reranker: a watcher ingests and never answers a query, so the CrossEncoder is
+# a second torch model loaded for the life of the process and never used.
+# `is_reranker_enabled` treats "0" as off before it imports sentence_transformers.
+WATCH_PROCESS_ENV: dict[str, str] = {
+    "LLMLIBRARIAN_PROCESSOR_LOG_LEVEL": "ERROR",
+    "LLMLIBRARIAN_INGEST_LOG_LEVEL": "FATAL",
+    "LLMLIBRARIAN_SUPPRESS_RECOVERABLE_WARNINGS": "1",
+    "LLMLIBRARIAN_RERANK": "0",
+}
+
+# Floor on a watch daemon's uptime before the memory guard may restart it.
+# Restarting is cheap (the watcher re-reconciles on start) but the generated
+# unit carries StartLimitBurst=3 / StartLimitIntervalSec=300, so keep restarts
+# far rarer than that.
+WATCH_RESTART_MIN_UPTIME_SECONDS = 1800.0
+
 
 def _ensure_pal_home() -> None:
     PAL_HOME.mkdir(parents=True, exist_ok=True)
@@ -1915,11 +1932,6 @@ class SiloWatcher:
         self.allow_cloud = allow_cloud
         self.label = label
         self.startup_message = startup_message
-        watch_env = {
-            "LLMLIBRARIAN_PROCESSOR_LOG_LEVEL": "ERROR",
-            "LLMLIBRARIAN_INGEST_LOG_LEVEL": "FATAL",
-            "LLMLIBRARIAN_SUPPRESS_RECOVERABLE_WARNINGS": "1",
-        }
         self._read_manifest = _read_file_manifest
         self._load_limits_config = _load_limits_config
         self._collect_files = collect_files
@@ -2368,6 +2380,24 @@ class SiloWatcher:
                 f"Watching {self.label} (check every {int(self.interval)}s, wait {self.debounce}s after edits). Ctrl+C to stop."
             )
         _ensure_src_on_path()
+        # Resident for days, ingests in bursts: drop the embedding model between
+        # bursts, and restart once idle if the process still sits above its
+        # budget (unload_models cannot return memory to the OS). The MCP server
+        # has done both since 2026-11-30; a watcher is the same shape.
+        from model_idle import (
+            start_idle_reaper,
+            start_memory_guard,
+            watch_restart_above_bytes,
+        )
+
+        _watch_busy = lambda: bool(self._queue) or bool(self._parked)
+        start_idle_reaper(is_busy=_watch_busy, stop=self._stop)
+        start_memory_guard(
+            is_busy=_watch_busy,
+            stop=self._stop,
+            budget=watch_restart_above_bytes,
+            min_uptime=WATCH_RESTART_MIN_UPTIME_SECONDS,
+        )
         from watch_telemetry import EVENT_WATCH_START, emit_watch_event
 
         emit_watch_event(
@@ -2610,11 +2640,7 @@ def _pull_watch_path_mode(
     # Provisional title from the folder name; upgraded to the silo slug once
     # add_silo resolves it (matches launchd label io.llmlibrarian.watch.<slug>).
     _set_process_title("watch", path.name)
-    watch_env = {
-        "LLMLIBRARIAN_PROCESSOR_LOG_LEVEL": "ERROR",
-        "LLMLIBRARIAN_INGEST_LOG_LEVEL": "FATAL",
-        "LLMLIBRARIAN_SUPPRESS_RECOVERABLE_WARNINGS": "1",
-    }
+    watch_env = dict(WATCH_PROCESS_ENV)
     previous_env = {key: os.environ.get(key) for key in watch_env}
     try:
         os.environ.update(watch_env)
@@ -2680,9 +2706,7 @@ def _argv_requests_watch_pull(argv: list[str]) -> bool:
 
 
 def _apply_watch_process_env() -> None:
-    os.environ["LLMLIBRARIAN_PROCESSOR_LOG_LEVEL"] = "ERROR"
-    os.environ["LLMLIBRARIAN_INGEST_LOG_LEVEL"] = "FATAL"
-    os.environ["LLMLIBRARIAN_SUPPRESS_RECOVERABLE_WARNINGS"] = "1"
+    os.environ.update(WATCH_PROCESS_ENV)
 
 
 def _pull_watch_status_mode(path_input: str | None, json_output: bool, prune_stale: bool) -> int:
@@ -4624,9 +4648,7 @@ def _set_process_title(*parts: object) -> None:
 def main() -> int:
     if _argv_requests_watch_pull(sys.argv[1:]) and os.environ.get("LLMLIBRARIAN_WATCH_ENV_APPLIED") != "1":
         env = os.environ.copy()
-        env["LLMLIBRARIAN_PROCESSOR_LOG_LEVEL"] = "ERROR"
-        env["LLMLIBRARIAN_INGEST_LOG_LEVEL"] = "FATAL"
-        env["LLMLIBRARIAN_SUPPRESS_RECOVERABLE_WARNINGS"] = "1"
+        env.update(WATCH_PROCESS_ENV)
         env["LLMLIBRARIAN_WATCH_ENV_APPLIED"] = "1"
         os.execvpe(sys.executable, [sys.executable] + sys.argv, env)
     if _argv_requests_watch_pull(sys.argv[1:]):

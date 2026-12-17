@@ -154,3 +154,47 @@ def test_guard_respects_min_uptime(monkeypatch):
     finally:
         stop.set()
         thread.join(timeout=1)
+
+
+def test_watch_budget_env(monkeypatch):
+    monkeypatch.delenv("LLMLIBRARIAN_WATCH_RESTART_ABOVE_MB", raising=False)
+    assert model_idle.watch_restart_above_bytes() == 600.0 * 1024 * 1024
+    monkeypatch.setenv("LLMLIBRARIAN_WATCH_RESTART_ABOVE_MB", "250")
+    assert model_idle.watch_restart_above_bytes() == 250.0 * 1024 * 1024
+    monkeypatch.setenv("LLMLIBRARIAN_WATCH_RESTART_ABOVE_MB", "junk")
+    assert model_idle.watch_restart_above_bytes() == 600.0 * 1024 * 1024
+    # A watch budget must not be read from, or disabled by, the MCP knob.
+    monkeypatch.delenv("LLMLIBRARIAN_WATCH_RESTART_ABOVE_MB", raising=False)
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_RESTART_ABOVE_MB", "0")
+    assert model_idle.watch_restart_above_bytes() == 600.0 * 1024 * 1024
+
+
+def test_memory_guard_uses_injected_budget(monkeypatch):
+    """A watcher passes its own budget; the MCP knob must not govern it."""
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_RESTART_ABOVE_MB", "0")  # would disable the guard
+    calls: list[int] = []
+    stop = threading.Event()
+    model_idle.touch()
+    thread = model_idle.start_memory_guard(
+        idle_after=0.01,
+        stop=stop,
+        restart=lambda: calls.append(1),
+        footprint=lambda: 700 * 2**20,
+        poll=0.05,
+        min_uptime=0.0,
+        budget=lambda: 600.0 * 2**20,
+    )
+    try:
+        assert thread is not None, "injected budget must override the disabled MCP knob"
+        deadline = time.time() + 2
+        while not calls and time.time() < deadline:
+            time.sleep(0.05)
+        assert calls, "guard must restart once idle footprint exceeds the injected budget"
+    finally:
+        stop.set()
+        if thread is not None:
+            thread.join(timeout=1)
+
+
+def test_memory_guard_disabled_by_zero_budget():
+    assert model_idle.start_memory_guard(budget=lambda: 0.0) is None
