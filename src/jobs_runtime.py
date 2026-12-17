@@ -288,15 +288,17 @@ def render_systemd_unit(
         "Restart=on-failure",
         f"RestartSec={int(restart_sec)}",
         "LimitNOFILE=8192",
-        # A watcher idles almost always, but one ingest loads the Qwen3 embedder
-        # and a CUDA context that unload_models cannot hand back to the OS. The
-        # gentle path is the in-process memory guard (LLMLIBRARIAN_WATCH_RESTART_
-        # ABOVE_MB); these are the backstop. MemorySwapMax is the one that
-        # matters: without it the ratchet goes quietly to swap instead of
-        # tripping anything (three watchers held 1.3 GB of swap for 65 MB of
-        # working set, 2026-12-16). The hard cap stays generous so that turning
-        # image vision on for a silo -- which also loads OpenCLIP, ~600 MB --
-        # cannot start an OOM-restart loop mid-ingest.
+        # A watcher carries ~440 MB of private memory and idles almost always.
+        # Measured 2026-12-16: that is import cost, present ~37 s after startup
+        # and before any ingest -- not an ingest ratchet -- so these caps bound
+        # it rather than remove it. MemorySwapMax is the one that matters:
+        # without a swap cap the footprint drains quietly into swap instead of
+        # tripping anything (three watchers held 1.3 GB of swap for a 65 MB
+        # resident set after 12 days). The in-process memory guard
+        # (LLMLIBRARIAN_WATCH_RESTART_ABOVE_MB) is the gentle path; this is the
+        # backstop. The hard cap stays generous so that turning image vision on
+        # for a silo -- which also loads OpenCLIP, ~600 MB -- cannot start an
+        # OOM-restart loop mid-ingest.
         "MemoryHigh=1536M",
         "MemoryMax=3G",
         "MemorySwapMax=512M",

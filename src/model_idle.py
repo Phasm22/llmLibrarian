@@ -135,11 +135,12 @@ def watch_restart_above_bytes() -> float:
     """Idle footprint above which a watch daemon restarts itself; 0 disables.
 
     LLMLIBRARIAN_WATCH_RESTART_ABOVE_MB, default 600. A watcher is idle almost
-    always, but one ingest loads the Qwen3 embedder and a CUDA context and
-    ``unload_models`` cannot hand that back to the OS, so the process ratchets
-    up and the kernel quietly swaps it out (three watchers held 1.3 GB of swap
-    for 65 MB of working set, 2026-12-16). Restarting an idle watcher is cheap:
-    it re-reconciles against the manifest on start.
+    always and already carries ~440 MB of private memory ~37 s after startup,
+    before any ingest (measured 2026-12-16), so the budget sits above that
+    floor and catches genuine growth on top of it rather than firing every
+    cycle. ``unload_models`` cannot hand memory back to the OS, so restarting
+    is the only way to return it; restarting an idle watcher is cheap, since it
+    re-reconciles against the manifest on start.
     """
     raw = os.environ.get("LLMLIBRARIAN_WATCH_RESTART_ABOVE_MB", "").strip()
     try:
