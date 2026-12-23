@@ -2398,7 +2398,18 @@ class SiloWatcher:
             max_depth,
             max_file_bytes,
             follow_symlinks=False,
+            stats=scan,
         )
+        if scan.get("unreadable_dirs"):
+            from watch_scan import under_unreadable_dir, unreadable_message
+
+            for directory in scan["unreadable_dirs"]:
+                message = f"WARNING: {self.label}: {unreadable_message(directory)}"
+                self._logger.warning(message)
+                print(message, file=sys.stderr, flush=True)
+        else:
+            def under_unreadable_dir(_path: str, _stats: dict) -> bool:
+                return False
         current: dict[str, tuple[float, int]] = {}
         for p, _k in file_list:
             try:
@@ -2417,7 +2428,7 @@ class SiloWatcher:
         skipped = 0
         if isinstance(manifest_files, dict):
             for path_str in list(manifest_files.keys()):
-                if path_str not in current:
+                if path_str not in current and not under_unreadable_dir(path_str, scan):
                     self._queue_action(path_str, "delete")
                     queued_removes += 1
         for path_str, (mtime, size) in current.items():
