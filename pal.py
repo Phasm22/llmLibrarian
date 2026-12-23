@@ -2466,18 +2466,19 @@ class SiloWatcher:
                 self._log(f"{self.label}: exclude verify failed: {exc}")
 
     def _warn_if_image_extra_missing(self) -> None:
-        """One WARNING at startup when this folder has images but the image extra is absent."""
+        """One WARNING at startup when this folder has images but the image extra is absent.
+
+        Asks the MCP server, which does the embedding, rather than probing here:
+        a local probe imports open_clip + torch, and every watcher then holds
+        that ~330 MB for life just to decide whether to print one line.
+        """
         try:
             _ensure_src_on_path()
-            from image_embeddings import (
-                IMAGE_EXTRA_MISSING_MESSAGE,
-                folder_has_image_files,
-                image_backend_status,
-            )
+            from watch_scan import IMAGE_EXTRA_MISSING_MESSAGE, folder_has_image_files
 
-            if image_backend_status()["status"] == "ok":
-                return
             if not folder_has_image_files(self.root):
+                return
+            if _mcp_image_backend_state() != "missing":
                 return
         except Exception:
             self._logger.debug("image extra check failed", exc_info=True)
