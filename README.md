@@ -194,7 +194,29 @@ uv run python scripts/smoke_deploy.py http://127.0.0.1:8765/mcp --query "overvie
 ## Background services
 
 On macOS, use `pal chroma`, `pal mcp`, and `pal daemon` to manage launchd services;
-the native app shows their status and exposes start/restart controls. For Linux
+the native app shows their status and exposes start/restart controls. After
+indexing at least one folder, from the checkout with the venv active:
+
+```bash
+pal chroma install               # index server on 127.0.0.1:8000
+pal mcp install --allow-writes   # MCP server on 127.0.0.1:8765
+pal daemon install               # one watcher per indexed folder
+```
+
+`pal mcp install` creates `.env.mcp` (mode 600, loopback only, a new bearer token)
+if there is none, and never changes an existing one. Watchers index through the
+MCP server, so they need `--allow-writes`; leave it off for a read-only server.
+`pal uninstall` removes all three services and keeps your index; `--purge` also
+removes logs and the folder list, and `--purge-data` deletes the index too.
+
+**Folders macOS protects.** `~/Documents`, `~/Desktop`, `~/Downloads`, iCloud Drive and
+external disks need permission for background services, even if `pal pull` from
+Terminal works. macOS asks once for the checkout's Python: click Allow. The MCP server
+can stop answering until you do. If it was denied, watchers log `cannot read <folder>`
+and keep the existing index; allow that Python under System Settings → Privacy &
+Security → Files and Folders, then run `pal mcp stop && pal mcp start && pal daemon sync`.
+
+For Linux
 systemd setup and the maintainer's optional `pc-stacks` wrapper, see
 [Chroma and stack setup](docs/CHROMA_AND_STACK.md). `pc-stacks` is host-specific,
 not a prerequisite shipped with this project.
