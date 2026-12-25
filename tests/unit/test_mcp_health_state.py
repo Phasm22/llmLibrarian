@@ -109,6 +109,7 @@ def test_startup_with_missing_image_backend_is_degraded_then_recovers(health, mo
     buf, _db = health
     _set_image_backend(monkeypatch, "missing")
     mcp_server._health_startup()
+    mcp_server._refresh_image_backend_health()  # the background thread's first check
     _set_image_backend(monkeypatch, "ok")
     mcp_server._refresh_image_backend_health()
 

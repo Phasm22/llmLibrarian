@@ -8,6 +8,7 @@ REPO="$HOME/llmLibrarian"
 NOTES="$HOME/sample-notes"
 # macOS guards ~/Documents, ~/Desktop, ~/Downloads, iCloud and external disks.
 GUARDED="$HOME/Documents/guarded-notes"
+PENDING="$HOME/Desktop/pending-notes"
 DB="$REPO/my_brain_db"
 AGENTS="$HOME/Library/LaunchAgents"
 APP=/Applications/llmLibrarian.app
@@ -156,6 +157,28 @@ phase_privacy() {
   check "watcher says it cannot read the folder" eventually 90 watcher_reported_denial
   sleep 45  # past the 30s debounce, after which queued deletes would run
   check "denied folder keeps its index" searchable "Marrowstone archive shelf label" MS-7731
+  service_logs
+}
+
+# ~/Desktop has its own permission, so phase_privacy's recorded denial does not
+# answer this one: the prompt stays up, as it does until a person clicks it.
+mcp_label() { launchctl list | awk '/llmlibrarian.*mcp/{print $3; exit}'; }
+mcp_pid() { launchctl print "gui/$(id -u)/$(mcp_label)" 2>/dev/null | awk '$1 == "pid" {print $3; exit}'; }
+folder_open_is_waiting() {
+  local pid; pid="$(mcp_pid)"; [[ -n "$pid" ]] || return 1
+  sudo sample "$pid" 1 -mayDie 2>/dev/null | grep -m1 -E '__opendir2|__open_nocancel'
+}
+
+phase_prompt() {
+  activate || return
+  mkdir -p "$PENDING"
+  echo "The Saltmarsh ledger reference is SL-5126." > "$PENDING/ledger.md"
+  check "folder in ~/Desktop indexes from the terminal" pal pull "$PENDING"
+  check "MCP restarts with that folder configured" launchctl kickstart -k "gui/$(id -u)/$(mcp_label)"
+  check "MCP is waiting on the unanswered folder prompt" eventually 40 folder_open_is_waiting
+  check "MCP answers /healthz while the prompt waits" eventually 20 mcp_up
+  check "MCP tool calls work while the prompt waits" eventually 60 searchable "Saltmarsh ledger reference" SL-5126
+  check "the prompt was still waiting" folder_open_is_waiting
   service_logs
 }
 

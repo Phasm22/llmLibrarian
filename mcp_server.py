@@ -1,3 +1,4 @@
+import asyncio
 import atexit
 import errno
 import logging
@@ -437,8 +438,6 @@ def _http_request_or_none():
 
 async def _http_peer(request) -> dict:
     """``{pid, app}`` for a loopback HTTP caller; empty for remote or unknown peers."""
-    import asyncio
-
     client = getattr(request, "client", None)
     if client is None or client.host not in {"127.0.0.1", "::1", "localhost"}:
         return {"remote_host": client.host} if client is not None else {}
@@ -1309,13 +1308,8 @@ def _health_startup() -> None:
     """First state line, once the HTTP server is listening."""
     if _db_present():
         _HEALTH.set("ready", "listening; db present", db_exists=True)
-    # A missing DB has already set degraded via _db_present.
-    # Startup check only: the re-check timer starts from the server's startup hook
-    # (_start_image_backend_timer), so state tests never leave a thread running.
-    try:
-        _refresh_image_backend_health()
-    except Exception:
-        _logger.debug("image backend startup check failed", exc_info=True)
+    # A missing DB has already set degraded via _db_present. This runs on the event
+    # loop, so it must not touch silo folders: _start_image_backend_timer does.
 
 
 _HEALTH_IMAGE_BACKEND_MISSING = "image embeddings unavailable: run `uv sync --extra image`"
@@ -1379,18 +1373,23 @@ def _refresh_image_backend_health() -> dict:
 
 
 def _start_image_backend_timer() -> None:
-    """Cached re-check every IMAGE_BACKEND_WATCH_SECONDS (never per file). Runs once."""
+    """Check now, then every IMAGE_BACKEND_WATCH_SECONDS (never per file). Runs once.
+
+    The check walks silo folders, and macOS suspends that syscall for as long as a
+    folder permission prompt is unanswered. It therefore stays on its own thread,
+    the first check included.
+    """
     global _image_backend_watch_thread
     if _image_backend_watch_thread is not None:
         return
 
     def _loop() -> None:
         while True:
-            time.sleep(IMAGE_BACKEND_WATCH_SECONDS)
             try:
                 _refresh_image_backend_health()
             except Exception:
-                _logger.debug("image backend re-check failed", exc_info=True)
+                _logger.debug("image backend check failed", exc_info=True)
+            time.sleep(IMAGE_BACKEND_WATCH_SECONDS)
 
     _image_backend_watch_thread = threading.Thread(
         target=_loop, name="image-backend-watch", daemon=True
@@ -3890,8 +3889,10 @@ async def healthz(request: Request) -> Response:
     # Additive. "ok" | "missing": the cached capability, not a live probe.
     from image_embeddings import image_backend_status
 
-    body["image_backend"] = image_backend_status()["status"]
-    # Additive. True when "missing" matters: configured silos hold image files.
+    # Off the loop: an expired or not-yet-filled cache probes by importing torch.
+    body["image_backend"] = (await asyncio.to_thread(image_backend_status))["status"]
+    # Additive. True when "missing" matters: configured silos hold image files;
+    # False until the first background scan finishes.
     body["image_backend_required"] = bool(_IMAGE_EXTRA_STATE["required"])
     if _LITE_URL_PATH:
         body["lite_path"] = _LITE_URL_PATH

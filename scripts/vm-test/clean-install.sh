@@ -163,6 +163,7 @@ else
   record FAIL "guest rebooted" "did not come back"
 fi
 phase privacy
+phase prompt
 phase mcpb
 phase uninstall
 

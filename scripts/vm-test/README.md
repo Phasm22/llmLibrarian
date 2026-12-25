@@ -37,5 +37,6 @@ inside the guest. Never an index, an env file, a token or a personal folder.
 - Installing the `.mcpb` in Claude Desktop (needs a sign-in). It unpacks the bundle and
   starts its server over stdio instead.
 - The macOS permission prompt for `~/Documents` (needs clicking). The script records
-  "Don't Allow" for it and checks that the index survives.
+  "Don't Allow" for it and checks that the index survives. For `~/Desktop` it
+  leaves the prompt unanswered and checks that the MCP server still answers.
 - The `image` and `ocr` extras, and `pal ask` (needs Ollama and a model).
