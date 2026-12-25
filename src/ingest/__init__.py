@@ -1513,10 +1513,10 @@ def collect_files(
                 if stats is not None:
                     supported = stats.setdefault("supported_kind", {})
                     supported[kind] = int(supported.get(kind, 0)) + 1
-    except PermissionError:
-        pass
-    except OSError:
-        pass
+    except OSError as exc:
+        from watch_scan import note_unreadable_dir
+
+        note_unreadable_dir(stats, root, exc, is_root=current_depth == 0)
     return out
 
 
@@ -2293,6 +2293,14 @@ def run_add(
             follow_symlinks=follow_symlinks,
             stats=collect_stats,
         )
+    from watch_scan import under_unreadable_dir, unreadable_message
+
+    unreadable_dirs = [str(d) for d in collect_stats.get("unreadable_dirs") or []]
+    if str(path) in unreadable_dirs:
+        # An empty listing here would delete everything already indexed.
+        raise PermissionError(unreadable_message(str(path)))
+    for directory in unreadable_dirs:
+        print(f"[llmli][WARN] {unreadable_message(directory)}", file=sys.stderr)
     # Initialize both embedding stacks before extraction or Chroma mutation.
     # A photo-only ingest still writes searchable text summary chunks, so both
     # backends are required; silently skipping photos creates a registered silo
@@ -2496,7 +2504,11 @@ def run_add(
         last_image_progress_at = extraction_started_at
     
         if incremental and isinstance(manifest_files, dict):
-            removed = [path_str for path_str in manifest_files.keys() if path_str not in current_paths]
+            removed = [
+                path_str
+                for path_str in manifest_files.keys()
+                if path_str not in current_paths and not under_unreadable_dir(path_str, collect_stats)
+            ]
             for path_str in removed:
                 ledger_sources_to_replace.add(path_str)
                 _delete_source_from_collections(
@@ -2673,7 +2685,11 @@ def run_add(
                     silo_entry["files"] = files_map
                 # Remove deleted
                 for path_str in list(files_map.keys()):
-                    if path_str not in current_paths and path_str not in [str(z) for z in zips]:
+                    if (
+                        path_str not in current_paths
+                        and path_str not in [str(z) for z in zips]
+                        and not under_unreadable_dir(path_str, collect_stats)
+                    ):
                         del files_map[path_str]
                 # Update regular files
                 for p, _k, h, p_res in regular_with_hash:
@@ -3118,6 +3134,13 @@ def update_single_file(
         size = stat.st_size
     except OSError:
         return _fail_single_file(db_path, path_str, "stat failed")
+    try:
+        # stat succeeds on files macOS won't let us open. Extraction would then
+        # yield no text and replace the indexed copy with nothing.
+        with p.open("rb") as fh:
+            fh.read(1)
+    except OSError:
+        return _fail_single_file(db_path, path_str, "file is not readable")
 
     kind = _detect_kind(p)
     if kind != "zip" and size > max_file_bytes:

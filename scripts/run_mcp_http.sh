@@ -32,6 +32,12 @@ if [[ "$require_auth_lc" == "true" || "$require_auth_lc" == "1" || "$require_aut
     echo "Set LLMLIBRARIAN_MCP_AUTH_TOKEN or LLMLIBRARIAN_MCP_AUTH_TOKENS in $ENV_FILE." >&2
     exit 1
   fi
+  # .env.mcp.example is public, so its placeholder is a token everyone knows.
+  if [[ -z "${LLMLIBRARIAN_MCP_AUTH_TOKENS:-}" && "${LLMLIBRARIAN_MCP_AUTH_TOKEN:-}" == replace_me* ]]; then
+    echo "LLMLIBRARIAN_MCP_AUTH_TOKEN in $ENV_FILE is still the example placeholder." >&2
+    echo "Generate a real one: openssl rand -hex 32" >&2
+    exit 1
+  fi
 fi
 
 # Prefer our renamed interpreter (see pal.py's _daemon_runtime_metadata) so
