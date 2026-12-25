@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import shutil
 import signal
 import subprocess
@@ -1566,8 +1567,18 @@ def _ensure_mcp_client_env() -> None:
     pal client in a fresh shell posts to the default /mcp, the server responds
     404 before reaching the tool layer, and the MCP client surfaces the opaque
     error "Session terminated".
+
+    Routing and auth are loaded independently. A caller that pins routing (the
+    watcher launchd/systemd units export LLMLIBRARIAN_MCP_PATH) still needs the
+    bearer token from .env.mcp: conflating the two meant every generated
+    watcher unit authenticated as anonymous and got 401 on its first write the
+    moment the operator turned auth on.
     """
-    if os.environ.get("LLMLIBRARIAN_MCP_URL") or os.environ.get("LLMLIBRARIAN_MCP_PATH"):
+    have_routing = bool(
+        os.environ.get("LLMLIBRARIAN_MCP_URL") or os.environ.get("LLMLIBRARIAN_MCP_PATH")
+    )
+    have_token = bool(os.environ.get("LLMLIBRARIAN_MCP_BEARER_TOKEN"))
+    if have_routing and have_token:
         return
     for candidate in _mcp_env_file_candidates():
         try:
@@ -1576,23 +1587,33 @@ def _ensure_mcp_client_env() -> None:
         except OSError:
             continue
         parsed = _parse_env_file(candidate)
-        found = {k: v for k, v in parsed.items() if k in _MCP_CLIENT_ENV_KEYS and v}
-        if not found:
-            continue
-        for key, val in found.items():
-            os.environ.setdefault(key, val)
+        # A caller that pinned routing keeps it exactly as given — pulling the
+        # file's other routing keys in behind its back would silently move the
+        # port out from under an explicit host/path.
+        found = (
+            {}
+            if have_routing
+            else {k: v for k, v in parsed.items() if k in _MCP_CLIENT_ENV_KEYS and v}
+        )
         # Match server default: auth required unless explicitly disabled.
         require_raw = parsed.get("LLMLIBRARIAN_MCP_REQUIRE_AUTH")
         if require_raw is None:
             require_auth = True
         else:
             require_auth = require_raw.strip().lower() in {"1", "true", "yes", "on"}
-        if require_auth:
+        tok = None
+        if require_auth and not have_token:
             from mcp_http_security import select_client_bearer_token
 
             tok = select_client_bearer_token(parsed)
-            if tok:
-                os.environ.setdefault("LLMLIBRARIAN_MCP_BEARER_TOKEN", tok)
+        # A file that carries neither routing nor a usable token tells us
+        # nothing; keep looking down the candidate list.
+        if not found and not tok:
+            continue
+        for key, val in found.items():
+            os.environ.setdefault(key, val)
+        if tok:
+            os.environ.setdefault("LLMLIBRARIAN_MCP_BEARER_TOKEN", tok)
         return
 
 
@@ -1657,6 +1678,61 @@ class _MCPHTTPError(RuntimeError):
     def __init__(self, status: int, detail: str) -> None:
         super().__init__(f"MCP HTTP {status}: {detail}")
         self.status = status
+        self.detail = detail
+        self.retry_after_s = _parse_retry_after(detail)
+
+    @property
+    def retryable(self) -> bool:
+        """429/503 are the server asking us to come back, not a hard failure."""
+        return self.status in {429, 503}
+
+
+def _parse_retry_after(detail: str) -> float | None:
+    """Pull retry_after_s out of the server's error/v1 JSON body, if present."""
+    try:
+        body = json.loads(detail)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    err = body.get("error")
+    if not isinstance(err, dict):
+        return None
+    raw = err.get("retry_after_s")
+    try:
+        val = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return val if val >= 0 else None
+
+
+# A rate-limited or briefly unavailable server is a transient condition. Retry
+# it here rather than letting it reach a caller that would exit: a watcher that
+# exits is restarted by launchd/systemd within seconds, and a fleet of them
+# restarting in lockstep is what produces the rate limit in the first place.
+_MCP_RETRY_ATTEMPTS = 5
+_MCP_RETRY_MAX_SLEEP = 30.0
+
+
+def _mcp_post_with_retry(body: dict, timeout: float) -> dict | None:
+    delay = 1.0
+    last: _MCPHTTPError | None = None
+    for attempt in range(_MCP_RETRY_ATTEMPTS):
+        try:
+            return _mcp_post(body, timeout)
+        except _MCPHTTPError as exc:
+            if not exc.retryable:
+                raise
+            last = exc
+            if attempt == _MCP_RETRY_ATTEMPTS - 1:
+                break
+            wait = exc.retry_after_s if exc.retry_after_s is not None else delay
+            # Spread a fleet of watchers that would otherwise retry in lockstep.
+            wait = min(max(wait, 0.1), _MCP_RETRY_MAX_SLEEP)
+            time.sleep(wait + random.uniform(0, min(wait, 1.0)))
+            delay = min(delay * 2, _MCP_RETRY_MAX_SLEEP)
+    assert last is not None
+    raise last
 
 
 def _mcp_post(body: dict, timeout: float) -> dict | None:
@@ -1703,7 +1779,7 @@ def _mcp_call(tool: str, timeout: float = 600.0, **args) -> dict:
     replaces pulled ~40 MB of imports (pydantic, httpx, opentelemetry) into
     each long-lived watcher and spun up an event loop per call.
     """
-    reply = _mcp_post(
+    reply = _mcp_post_with_retry(
         {
             "jsonrpc": "2.0",
             "id": 1,
@@ -1842,6 +1918,56 @@ def _watch_mcp_wait_seconds() -> float:
         return max(0.0, float(raw))
     except ValueError:
         return 120.0
+
+
+def _watch_fail_hold_seconds() -> float:
+    """How long a watcher stays alive after a fatal startup error.
+
+    A supervised watcher that exits is restarted immediately — launchd's
+    KeepAlive throttles to 10s, systemd's Restart= to RestartSec. When the
+    cause is a *standing* condition (write tools disabled on the shared MCP
+    server, a bad token, a server that never comes up) every watcher in the
+    fleet then re-attempts six times a minute forever. That loop is what filled
+    ~1.7 GB of stderr with one repeated line and tripped the server's own
+    60/min rate limit, which in turn kept the failure alive.
+
+    So hold the process open instead of exiting hot: one attempt per hold
+    window, one error line per attempt.
+
+    Only a supervised watcher holds. The generated launchd/systemd units export
+    LLMLIBRARIAN_WATCH_SUPERVISED=1; a foreground `pal pull <dir> --watch` has
+    nothing restarting it, so it keeps reporting the error and exiting at once
+    rather than appearing to hang. LLMLIBRARIAN_WATCH_FAIL_HOLD overrides the
+    window either way, and 0 disables the hold.
+    """
+    raw = os.environ.get("LLMLIBRARIAN_WATCH_FAIL_HOLD")
+    if raw is not None:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    supervised = (os.environ.get("LLMLIBRARIAN_WATCH_SUPERVISED") or "").strip().lower()
+    if supervised not in {"1", "true", "yes", "on"}:
+        return 0.0
+    return 300.0
+
+
+def _watch_startup_hold(reason: str) -> int:
+    """Report a fatal watch-startup error, then idle before exiting non-zero."""
+    hold = _watch_fail_hold_seconds()
+    suffix = ""
+    if hold > 0:
+        suffix = (
+            f"\nHolding {hold:.0f}s before exit so the supervisor cannot hot-loop; "
+            "set LLMLIBRARIAN_WATCH_FAIL_HOLD=0 to exit immediately."
+        )
+    print(f"Error: {reason}{suffix}", file=sys.stderr, flush=True)
+    if hold > 0:
+        try:
+            time.sleep(hold)
+        except KeyboardInterrupt:
+            pass
+    return 1
 
 
 def _mcp_healthcheck_wait(timeout: float, poll: float = 3.0) -> tuple[bool, str]:
@@ -2346,18 +2472,19 @@ class SiloWatcher:
                 self._log(f"{self.label}: exclude verify failed: {exc}")
 
     def _warn_if_image_extra_missing(self) -> None:
-        """One WARNING at startup when this folder has images but the image extra is absent."""
+        """One WARNING at startup when this folder has images but the image extra is absent.
+
+        Asks the MCP server, which does the embedding, rather than probing here:
+        a local probe imports open_clip + torch, and every watcher then holds
+        that ~330 MB for life just to decide whether to print one line.
+        """
         try:
             _ensure_src_on_path()
-            from image_embeddings import (
-                IMAGE_EXTRA_MISSING_MESSAGE,
-                folder_has_image_files,
-                image_backend_status,
-            )
+            from watch_scan import IMAGE_EXTRA_MISSING_MESSAGE, folder_has_image_files
 
-            if image_backend_status()["status"] == "ok":
-                return
             if not folder_has_image_files(self.root):
+                return
+            if _mcp_image_backend_state() != "missing":
                 return
         except Exception:
             self._logger.debug("image extra check failed", exc_info=True)
@@ -2625,12 +2752,10 @@ def _pull_watch_path_mode(
     # and give up permanently, leaving the watcher dead until manually restarted.
     ok, msg = _mcp_healthcheck_wait(_watch_mcp_wait_seconds())
     if not ok:
-        print(
-            f"Error: --watch requires the shared MCP server to be running. {msg}\n"
-            "Start it (e.g. via the systemd unit in README) and retry.",
-            file=sys.stderr,
+        return _watch_startup_hold(
+            f"--watch requires the shared MCP server to be running. {msg}\n"
+            "Start it (e.g. via the systemd unit in README) and retry."
         )
-        return 1
     path = Path(path_input).resolve()
     # Provisional title from the folder name; upgraded to the silo slug once
     # add_silo resolves it (matches launchd label io.llmlibrarian.watch.<slug>).
@@ -2653,13 +2778,13 @@ def _pull_watch_path_mode(
                 confirm=True,
             )
         except Exception as exc:
-            print(f"Error: initial MCP add_silo failed: {exc}", file=sys.stderr)
-            return 1
+            return _watch_startup_hold(f"initial MCP add_silo failed: {exc}")
         status = str(res.get("status") or "")
         if status not in ("ok", "started", "queued", "exists", "updated", "added"):
             detail = res.get("error") or res.get("message") or status or "unknown"
-            print(f"Error: initial MCP add_silo returned status={status}: {detail}", file=sys.stderr)
-            return 1
+            return _watch_startup_hold(
+                f"initial MCP add_silo returned status={status}: {detail}"
+            )
         if prompt is not None or clear_prompt:
             if not _set_silo_prompt_for_path(path, prompt, clear_prompt=clear_prompt):
                 print("Error: unable to resolve silo for prompt override.", file=sys.stderr)

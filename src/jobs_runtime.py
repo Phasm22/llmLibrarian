@@ -13,6 +13,11 @@ from typing import Any
 SERVICE_DEBOUNCE_DEFAULT = 30.0
 SERVICE_INTERVAL_DEFAULT = 3600.0
 SERVICE_RESTART_DELAY_DEFAULT = 15
+# launchd has no StartLimitBurst, so unlike the systemd units it never gives up
+# on a watcher that fails every start. Raise its restart floor from the default
+# 10s instead: the systemd side is already capped by StartLimitIntervalSec /
+# StartLimitBurst in render_systemd_unit.
+WATCH_THROTTLE_SECONDS = 120
 SERVICE_PREFIX_LAUNCHD = "io.llmlibrarian.watch."
 SERVICE_PREFIX_SYSTEMD = "llmlibrarian-watch-"
 # The shared MCP server unit a watcher's --watch preflight depends on. Ordered
@@ -197,6 +202,11 @@ def _env_for_service(env: dict[str, str] | None = None) -> dict[str, str]:
     for key, value in source.items():
         if key in allowed:
             out[key] = str(value)
+    # Tells the watcher something will restart it, so a fatal startup error
+    # holds the process open instead of exiting into a supervisor hot-loop
+    # (pal._watch_startup_hold). A foreground run has no such marker and keeps
+    # failing fast.
+    out["LLMLIBRARIAN_WATCH_SUPERVISED"] = "1"
     return out
 
 
@@ -224,6 +234,14 @@ def render_launchd_plist(
         ],
         "RunAtLoad": True,
         "KeepAlive": True,
+        # launchd's default throttle is 10s. A watcher that cannot reach the
+        # shared MCP server, or whose writes are refused, would otherwise
+        # re-attempt six times a minute indefinitely — across the whole fleet
+        # that is thousands of calls an hour, enough to trip the server's own
+        # rate limit and to fill the stderr log with one repeated line. pal
+        # also holds a failed startup open (_watch_startup_hold); this is the
+        # supervisor-side floor for the cases that exit before reaching it.
+        "ThrottleInterval": WATCH_THROTTLE_SECONDS,
         "WorkingDirectory": workdir,
         "EnvironmentVariables": _env_for_service(env),
         # launchd's default soft limit (256) is shared across every launchd

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -173,7 +175,7 @@ def test_watcher_warns_at_startup_when_its_folder_has_images(monkeypatch, tmp_pa
     root = tmp_path / "photos"
     root.mkdir()
     (root / "a.png").write_bytes(b"x")
-    monkeypatch.setattr(image_embeddings, "image_backend_status", lambda **_: MISSING)
+    monkeypatch.setattr(pal, "_mcp_image_backend_state", lambda: "missing")
     watcher = _watcher(monkeypatch, root)
 
     watcher._warn_if_image_extra_missing()
@@ -187,11 +189,48 @@ def test_watcher_is_silent_for_a_text_folder_or_a_present_extra(monkeypatch, tmp
     root = tmp_path / "docs"
     root.mkdir()
     (root / "a.md").write_text("x")
-    monkeypatch.setattr(image_embeddings, "image_backend_status", lambda **_: MISSING)
+    monkeypatch.setattr(pal, "_mcp_image_backend_state", lambda: "missing")
     _watcher(monkeypatch, root)._warn_if_image_extra_missing()
     assert capsys.readouterr().err == ""
 
     (root / "b.png").write_bytes(b"x")
-    monkeypatch.setattr(image_embeddings, "image_backend_status", lambda **_: OK)
+    monkeypatch.setattr(pal, "_mcp_image_backend_state", lambda: "ok")
     _watcher(monkeypatch, root)._warn_if_image_extra_missing()
     assert capsys.readouterr().err == ""
+
+
+def test_watcher_is_silent_when_the_server_cannot_say(monkeypatch, tmp_path, capsys):
+    root = tmp_path / "photos"
+    root.mkdir()
+    (root / "a.png").write_bytes(b"x")
+    monkeypatch.setattr(pal, "_mcp_image_backend_state", lambda: None)
+    _watcher(monkeypatch, root)._warn_if_image_extra_missing()
+    assert capsys.readouterr().err == ""
+
+
+def test_running_watcher_never_imports_the_ml_stack(tmp_path):
+    """A watcher only relays paths to the MCP server; torch or chromadb in the
+    process is ~330 MB per silo for nothing (27 watchers held ~10 GB)."""
+    root = tmp_path / "photos"
+    root.mkdir()
+    (root / "a.png").write_bytes(b"x")
+    script = f"""
+import sys, threading
+from pathlib import Path
+import pal
+pal.PAL_HOME = Path({str(tmp_path / "pal")!r})
+pal._mcp_image_backend_state = lambda: "missing"
+pal._mcp_call_sync = lambda *a, **k: {{"status": "updated"}}
+w = pal.SiloWatcher(Path({str(root)!r}), db_path={str(tmp_path / "db")!r}, interval=0.2, debounce=0.1)
+threading.Timer(1.5, w.stop).start()
+w.run()
+heavy = {{"torch", "open_clip", "sklearn", "scipy", "transformers", "sentence_transformers", "chromadb"}}
+print("HEAVY", sorted(heavy & set(sys.modules)))
+"""
+    repo = Path(pal.__file__).resolve().parent
+    out = subprocess.run(
+        [sys.executable, "-c", script], cwd=repo, capture_output=True, text=True, timeout=60
+    )
+    assert out.returncode == 0, out.stderr
+    assert "WARNING" in out.stderr  # the check really ran
+    assert "HEAVY []" in out.stdout, out.stdout
