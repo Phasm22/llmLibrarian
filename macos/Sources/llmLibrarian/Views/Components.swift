@@ -157,6 +157,32 @@ struct KeyValueRow: View {
     }
 }
 
+/// KeyValueRow whose value is styled as a link; clicking it copies the value.
+struct CopyableValueRow: View {
+    let key: String
+    let value: String
+    let onCopy: () -> Void
+    var width: CGFloat = 110
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(key).foregroundStyle(.secondary).frame(width: width, alignment: .trailing)
+            Button(action: onCopy) {
+                Text(value)
+                    .zfont(.callout, design: .monospaced)
+                    .underline()
+                    .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .buttonStyle(.plain)
+            .help("Click to copy")
+            .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+            Spacer(minLength: 0)
+        }
+        .zfont(.callout)
+    }
+}
+
 /// Inspector-style field: label left, value right-aligned.
 struct DetailRow: View {
     let key: String
@@ -176,8 +202,12 @@ struct InspectorHeading: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View {
-        Text(text).zfont(.caption, weight: .semibold).foregroundStyle(.secondary).textCase(.uppercase)
-            .padding(.top, 6)
+        // A hairline above each section keeps stacked inspector sections apart.
+        VStack(alignment: .leading, spacing: 8) {
+            Divider()
+            Text(text).zfont(.caption, weight: .semibold).foregroundStyle(.secondary).textCase(.uppercase)
+        }
+        .padding(.top, 8)
     }
 }
 
@@ -268,37 +298,44 @@ struct SiloFixButtons: View {
     @EnvironmentObject private var store: LibrarianStore
     let silo: Silo
     var compact = false
-    @State private var confirmRemove = false
 
     var body: some View {
-        Button(compact ? "Locate…" : "Locate Folder…") { store.relocate(silo) }
-            .help("Choose the folder's new location; it is indexed as a new silo and this one is removed")
-        Button(compact ? "Remove…" : "Remove Silo…") { confirmRemove = true }
-            .help("Delete this silo's \(silo.chunks.grouped) chunks, its bookmark, and its watcher")
-            .confirmationDialog("Remove \(silo.displayName)?", isPresented: $confirmRemove, titleVisibility: .visible) {
-                Button("Remove Silo", role: .destructive) { store.removeSilo(silo) }
-            } message: {
-                Text("Deletes \(silo.chunks.grouped) indexed chunks for \(silo.tildePath), the bookmark, and the watcher job. The folder itself is not touched.")
-            }
+        if silo.isPrivate {
+            Button("Copy Original Path") { store.copy(silo.path, note: "Restore the private folder to this path") }
+                .help("Restore the folder to this path to preserve private scope; private relocation is not supported")
+        } else {
+            Button(compact ? "Locate…" : "Locate Folder…") { store.relocate(silo) }
+                .help("Index a replacement folder; keep the old index until you review and remove it")
+        }
+        Button(compact ? "Remove…" : "Remove Collection…", role: .destructive) { store.requestRemoval(silo) }
+            .disabled(!store.canRemove(silo))
+            .help("Remove the index and watcher; keep the original files")
     }
 }
 
 /// Error dialog with the fix attached, driven by `store.problem`.
 struct ProblemAlert: ViewModifier {
     @EnvironmentObject private var store: LibrarianStore
-    @State private var confirmRemove = false
 
     func body(content: Content) -> some View {
         content
             .alert(store.problem?.title ?? "", isPresented: Binding(get: { store.problem != nil }, set: { if !$0 { store.problem = nil } }),
                    presenting: store.problem) { p in
                 if let silo = p.silo, p.folderMissing {
-                    Button("Locate Folder…") { store.relocate(silo) }
-                    Button("Remove Silo…") { lastProblemSilo = silo; store.problem = nil; confirmRemove = true }
+                    if silo.isPrivate {
+                        Button("Copy Original Path") { store.copy(silo.path, note: "Restore the private folder to this path") }
+                    } else {
+                        Button("Locate Folder…") { store.relocate(silo) }
+                    }
+                    Button("Remove Collection…") { store.problem = nil; store.requestRemoval(silo) }
                 }
                 if let log = p.logPath, FileManager.default.fileExists(atPath: log) {
                     Button("Open Log") { store.problem = nil; store.openLog(log) }
                 }
+                if let silo = p.silo, !p.folderMissing {
+                    Button("Review Problems") { store.problem = nil; store.showActivity(.problems, silo: silo.slug) }
+                }
+                Button("Copy Details") { store.copy("\(p.title)\n\(p.message)", note: "Copied problem details") }
                 if let s = p.service {
                     Button("Show Service") { store.problem = nil; store.show(service: s) }
                 }
@@ -306,10 +343,21 @@ struct ProblemAlert: ViewModifier {
             } message: { p in
                 Text(p.message)
             }
-            .confirmationDialog("Remove \(pendingSilo?.displayName ?? "silo")?", isPresented: $confirmRemove, titleVisibility: .visible, presenting: pendingSilo) { silo in
-                Button("Remove Silo", role: .destructive) { store.removeSilo(silo) }
+            .confirmationDialog("Stop \(store.pendingStop?.title ?? "service")?",
+                                isPresented: Binding(get: { store.pendingStop != nil }, set: { if !$0 { store.pendingStop = nil } }),
+                                titleVisibility: .visible, presenting: store.pendingStop) { service in
+                Button("Stop", role: .destructive) { store.pendingStop = nil; store.stop(service) }
+                Button("Cancel", role: .cancel) { store.pendingStop = nil }
+            } message: { service in
+                Text(service.kind == .chroma ? "Queries and indexing depend on Chroma. They will be unavailable until it is started again." : "Assistants will lose the MCP endpoint until it is started again.")
+            }
+            .confirmationDialog("Remove \(store.pendingRemoval?.displayName ?? "collection")?",
+                                isPresented: Binding(get: { store.pendingRemoval != nil }, set: { if !$0 { store.pendingRemoval = nil } }),
+                                titleVisibility: .visible, presenting: store.pendingRemoval) { silo in
+                Button("Remove Collection", role: .destructive) { store.removeSilo(silo) }
+                Button("Cancel", role: .cancel) { store.pendingRemoval = nil }
             } message: { silo in
-                Text("Deletes \(silo.chunks.grouped) indexed chunks for \(silo.tildePath), the bookmark, and the watcher job. The folder itself is not touched.")
+                Text("Removes \(silo.chunks.grouped) indexed chunks, the collection bookmark, and its watcher. Original files at \(silo.path) stay on disk. This cannot be undone; add the folder again to rebuild its index.")
             }
             .confirmationDialog(
                 "Make \(store.pendingUnprivate?.displayName ?? "silo") shared?",
@@ -337,8 +385,6 @@ struct ProblemAlert: ViewModifier {
             }
     }
 
-    private var pendingSilo: Silo? { lastProblemSilo }
-    @State private var lastProblemSilo: Silo?
 }
 
 struct AddSiloSheet: View {
@@ -399,5 +445,23 @@ struct Warning: View {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
         }
         .zfont(.caption)
+    }
+}
+
+
+/// Quiet optional captions for toolbar actions; unaffected by table/body zoom.
+struct ToolbarActionLabelStyle: LabelStyle {
+    let showsTitle: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 4) {
+            configuration.icon
+            if showsTitle {
+                configuration.title
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+        }
     }
 }

@@ -13,6 +13,11 @@ from typing import Any
 SERVICE_DEBOUNCE_DEFAULT = 30.0
 SERVICE_INTERVAL_DEFAULT = 3600.0
 SERVICE_RESTART_DELAY_DEFAULT = 15
+# launchd has no StartLimitBurst, so unlike the systemd units it never gives up
+# on a watcher that fails every start. Raise its restart floor from the default
+# 10s instead: the systemd side is already capped by StartLimitIntervalSec /
+# StartLimitBurst in render_systemd_unit.
+WATCH_THROTTLE_SECONDS = 120
 SERVICE_PREFIX_LAUNCHD = "io.llmlibrarian.watch."
 SERVICE_PREFIX_SYSTEMD = "llmlibrarian-watch-"
 # The shared MCP server unit a watcher's --watch preflight depends on. Ordered
@@ -180,6 +185,11 @@ def _env_for_service(env: dict[str, str] | None = None) -> dict[str, str]:
         "LLMLIBRARIAN_CHROMA_HOST",
         "LLMLIBRARIAN_CHROMA_PORT",
         "LLMLIBRARIAN_CHROMA_SSL",
+        # Watchers must write the same vector space as the foreground/MCP client.
+        "LLMLIBRARIAN_EMBEDDING",
+        "LLMLIBRARIAN_EMBEDDING_MODEL",
+        "LLMLIBRARIAN_EMBEDDING_DEVICE",
+        "LLMLIBRARIAN_EMBEDDING_BATCH_SIZE",
         # Without these the watcher re-ingests a changed photo with no location,
         # silently stripping the place name a foreground `llmli add` resolved.
         "LLMLIBRARIAN_REVERSE_GEOCODE",
@@ -192,6 +202,11 @@ def _env_for_service(env: dict[str, str] | None = None) -> dict[str, str]:
     for key, value in source.items():
         if key in allowed:
             out[key] = str(value)
+    # Tells the watcher something will restart it, so a fatal startup error
+    # holds the process open instead of exiting into a supervisor hot-loop
+    # (pal._watch_startup_hold). A foreground run has no such marker and keeps
+    # failing fast.
+    out["LLMLIBRARIAN_WATCH_SUPERVISED"] = "1"
     return out
 
 
@@ -219,6 +234,14 @@ def render_launchd_plist(
         ],
         "RunAtLoad": True,
         "KeepAlive": True,
+        # launchd's default throttle is 10s. A watcher that cannot reach the
+        # shared MCP server, or whose writes are refused, would otherwise
+        # re-attempt six times a minute indefinitely — across the whole fleet
+        # that is thousands of calls an hour, enough to trip the server's own
+        # rate limit and to fill the stderr log with one repeated line. pal
+        # also holds a failed startup open (_watch_startup_hold); this is the
+        # supervisor-side floor for the cases that exit before reaching it.
+        "ThrottleInterval": WATCH_THROTTLE_SECONDS,
         "WorkingDirectory": workdir,
         "EnvironmentVariables": _env_for_service(env),
         # launchd's default soft limit (256) is shared across every launchd
@@ -283,6 +306,20 @@ def render_systemd_unit(
         "Restart=on-failure",
         f"RestartSec={int(restart_sec)}",
         "LimitNOFILE=8192",
+        # A watcher carries ~440 MB of private memory and idles almost always.
+        # Measured 2026-12-16: that is import cost, present ~37 s after startup
+        # and before any ingest -- not an ingest ratchet -- so these caps bound
+        # it rather than remove it. MemorySwapMax is the one that matters:
+        # without a swap cap the footprint drains quietly into swap instead of
+        # tripping anything (three watchers held 1.3 GB of swap for a 65 MB
+        # resident set after 12 days). The in-process memory guard
+        # (LLMLIBRARIAN_WATCH_RESTART_ABOVE_MB) is the gentle path; this is the
+        # backstop. The hard cap stays generous so that turning image vision on
+        # for a silo -- which also loads OpenCLIP, ~600 MB -- cannot start an
+        # OOM-restart loop mid-ingest.
+        "MemoryHigh=1536M",
+        "MemoryMax=3G",
+        "MemorySwapMax=512M",
         f"StandardOutput=append:{job.log_path}",
         f"StandardError=append:{stderr_path or job.log_path}",
         "",

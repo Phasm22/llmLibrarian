@@ -1,6 +1,9 @@
-import os
-import sys
+import atexit
 import importlib.util
+import os
+import shutil
+import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,10 +24,24 @@ if str(SRC) not in sys.path:
 # write into the production Chroma server. Block the bootstrap and scrub any
 # host-specific vars so tests only ever touch per-test tmp paths.
 os.environ["LLMLIBRARIAN_ENV_BOOTSTRAPPED"] = "1"
+# pal reads PAL_HOME once, at import. Left at ~/.pal, its daemon.json names the
+# live checkout, and pal then loads routing and the real bearer token from that
+# checkout's .env.mcp (which a failing assert would print).
+_TEST_PAL_HOME = tempfile.mkdtemp(prefix="llmli-test-pal-home-")
+atexit.register(shutil.rmtree, _TEST_PAL_HOME, ignore_errors=True)
+os.environ["PAL_HOME"] = _TEST_PAL_HOME
+# Same for MCP settings exported by the shell. Tests set the ones they need.
+os.environ.pop("LLMLI_MCP_ENV_FILE", None)
+for _key in [k for k in os.environ if k.startswith("LLMLIBRARIAN_MCP_")]:
+    os.environ.pop(_key)
 # Query auditing appends to $PAL_HOME/logs (default ~/.pal) on every MCP query
 # tool call. Off by default here so tests can't write into the operator's real
 # audit trail; test_query_audit.py re-enables it against tmp paths.
 os.environ["LLMLIBRARIAN_QUERY_AUDIT"] = "0"
+os.environ["LLMLIBRARIAN_ACTIVITY"] = "0"
+# Reranking is on whenever sentence-transformers imports. Pin it off so the
+# suite never loads the cross-encoder, including once retrieval calls it.
+os.environ["LLMLIBRARIAN_RERANK"] = "0"
 # The MCP result cache would let one test's stubbed retrieval answer another
 # call with the same arguments. Off by default; test_mcp_result_cache.py turns it on.
 os.environ["LLMLIBRARIAN_MCP_RESULT_CACHE_SECONDS"] = "0"
@@ -33,8 +50,6 @@ for _key in (
     "LLMLIBRARIAN_CHROMA_HOST",
     "LLMLIBRARIAN_CHROMA_PORT",
     "LLMLIBRARIAN_CHROMA_SSL",
-    "LLMLIBRARIAN_MCP_URL",
-    "LLMLIBRARIAN_MCP_PATH",
     "LLMLIBRARIAN_EMBEDDING_MODEL",
     "LLMLIBRARIAN_EMBEDDING_DEVICE",
 ):
@@ -84,7 +99,13 @@ _mcp_spec = importlib.util.spec_from_file_location("mcp_server", _mcp_path)
 if _mcp_spec is not None and _mcp_spec.loader is not None:
     _mcp_module = importlib.util.module_from_spec(_mcp_spec)
     sys.modules["mcp_server"] = _mcp_module
-    _mcp_spec.loader.exec_module(_mcp_module)
+    # mcp_server resolves its DB at import, and with no LLMLIBRARIAN_DB it finds
+    # the live one through Claude Desktop's settings or ~/llmLibrarian.
+    os.environ["LLMLIBRARIAN_DB"] = str(Path(_TEST_PAL_HOME) / "my_brain_db")
+    try:
+        _mcp_spec.loader.exec_module(_mcp_module)
+    finally:
+        os.environ.pop("LLMLIBRARIAN_DB", None)
 
 # Avoid color/style differences in test output formatting.
 os.environ.setdefault("LLMLIBRARIAN_EDITOR_SCHEME", "file")
@@ -103,6 +124,34 @@ def _reset_embedding_function_cache() -> Any:
     _reset_ef_cache_for_tests()
     yield
     _reset_ef_cache_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_pull_locks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep `pal pull` folder locks out of the operator's real ~/.pal/ingest_locks."""
+    pal = sys.modules.get("pal")
+    if pal is not None:
+        monkeypatch.setattr(pal, "PULL_LOCKS_DIR", tmp_path / "ingest_locks")
+
+
+@pytest.fixture(autouse=True)
+def _ignore_checkout_env_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hide this checkout's own .env.mcp from pal.
+
+    pal also looks in the project root and the working directory, so running the
+    suite from the live checkout would find the real file without PAL_HOME.
+    Files that tests create under tmp_path are still seen.
+    """
+    pal = sys.modules.get("pal")
+    if pal is None:
+        return
+    original = pal._mcp_env_file_candidates
+    real = {(ROOT / ".env.mcp").resolve(), (Path.cwd() / ".env.mcp").resolve()}
+    monkeypatch.setattr(
+        pal,
+        "_mcp_env_file_candidates",
+        lambda: [p for p in original() if p.resolve() not in real],
+    )
 
 
 @pytest.fixture
@@ -169,3 +218,35 @@ def mock_ollama(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setitem(sys.modules, "ollama", SimpleNamespace(chat=_chat))
     return state
+
+
+# --- Image backend capability (image_embeddings.image_backend_status) ---
+# The cached probe answers "is open_clip/torch/torchvision importable here?".
+# That answer differs between an image-extra checkout and the torch-free CI
+# runner, so no test may inherit a cached answer from another test or from
+# the machine it runs on.
+@pytest.fixture(autouse=True)
+def _isolate_image_backend_cache(monkeypatch):
+    import image_embeddings
+
+    monkeypatch.setattr(image_embeddings, "_IMAGE_BACKEND_CHECK", None)
+
+
+@pytest.fixture
+def image_backend_ready(monkeypatch):
+    """For tests that assume the image backend is installed.
+
+    Pins the canonical status to ``ok`` so the test exercises the image path
+    regardless of whether the runner has torch/open_clip. Tests that need the
+    backend genuinely missing set their own status instead.
+    """
+    import image_embeddings
+    import ingest
+
+    status = {"status": "ok", "reason": None, "checked_at": 0.0}
+    fake = lambda **_kw: dict(status)  # noqa: E731
+    # ingest binds image_backend_status by name at import, so patch the consumer
+    # as well as the source; mcp_server imports it lazily from the source.
+    monkeypatch.setattr(image_embeddings, "image_backend_status", fake)
+    monkeypatch.setattr(ingest, "image_backend_status", fake)
+    return status

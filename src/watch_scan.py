@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,33 @@ def should_descend_into_dir(dir_path: str | Path, exclude_patterns: list[str]) -
         if exclude_matches(dir_path, pattern):
             return False
     return True
+
+
+def note_unreadable_dir(stats: dict[str, Any] | None, directory: Path, exc: OSError, *, is_root: bool) -> None:
+    """Record a directory the walk could not list, so callers don't read it as empty.
+
+    A subdirectory that vanished mid-walk really is gone. A missing *root* is
+    more likely an unmounted volume, so it counts as unreadable.
+    """
+    if stats is None or (isinstance(exc, FileNotFoundError) and not is_root):
+        return
+    stats.setdefault("unreadable_dirs", []).append(str(directory))
+
+
+def under_unreadable_dir(path_str: str, stats: dict[str, Any]) -> bool:
+    """True when ``path_str`` sits in a directory the walk could not list."""
+    return any(path_str.startswith(d.rstrip("/") + "/") for d in stats.get("unreadable_dirs") or [])
+
+
+def unreadable_message(directory: str) -> str:
+    text = f"cannot read {directory}; its indexed files are kept as they were"
+    if sys.platform == "darwin":
+        text += (
+            ". If the folder exists, macOS is probably blocking background access: allow this Python "
+            f"({os.path.realpath(sys.executable)}) under System Settings > Privacy & Security > "
+            "Files and Folders (or Full Disk Access)"
+        )
+    return text
 
 
 def collect_files(
@@ -115,8 +143,8 @@ def collect_files(
                 if stats is not None:
                     supported = stats.setdefault("supported_kind", {})
                     supported[kind] = int(supported.get(kind, 0)) + 1
-    except (PermissionError, OSError):
-        pass
+    except OSError as exc:
+        note_unreadable_dir(stats, root, exc, is_root=current_depth == 0)
     return out
 
 
@@ -180,12 +208,43 @@ def vision_off_warning(images: int, total: int) -> str | None:
     )
 
 
+_IMAGE_SCAN_MAX_ENTRIES = 50_000
+IMAGE_EXTRA_MISSING_MESSAGE = (
+    "image files are in a configured folder but the image extra is not installed; "
+    "they will park until fixed. Run `uv sync --extra image` in the project checkout."
+)
+
+
+def folder_has_image_files(root: str | Path, *, max_entries: int = _IMAGE_SCAN_MAX_ENTRIES) -> bool:
+    """True when ``root`` holds a file the image backend would index.
+
+    Early exit on the first image; hidden directories are skipped and the walk
+    is capped at ``max_entries`` so a huge tree cannot stall startup. Returns
+    only a boolean: no filenames leave this function.
+    """
+    base = Path(root)
+    if not base.is_dir():
+        return False
+    seen = 0
+    for _dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for name in filenames:
+            if Path(name).suffix.lower() in IMAGE_EXTENSIONS:
+                return True
+            seen += 1
+            if seen >= max_entries:
+                return False
+    return False
+
+
 __all__ = [
-    "ADD_DEFAULT_INCLUDE",
     "ADD_DEFAULT_EXCLUDE",
-    "_read_file_manifest",
+    "ADD_DEFAULT_INCLUDE",
+    "IMAGE_EXTRA_MISSING_MESSAGE",
     "_load_limits_config",
+    "_read_file_manifest",
     "collect_files",
+    "folder_has_image_files",
     "image_share",
     "should_index",
     "vision_off_warning",

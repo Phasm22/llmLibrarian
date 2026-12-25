@@ -1,3 +1,5 @@
+import os
+
 from pal import _build_pull_env
 import pal
 
@@ -69,3 +71,17 @@ def test_run_llmli_falls_back_to_module_cli_when_no_workspace_cli(monkeypatch, t
     assert rc == 0
     expected_cli = str((pal.Path(pal.__file__).resolve().parent / "cli.py"))
     assert seen["cmd"][1] == expected_cli
+
+
+def test_watch_process_env_disables_reranker():
+    """A watch daemon ingests and never answers a query, so the cross-encoder
+    (a second torch model held for the life of the process) must stay unloaded."""
+    assert pal.WATCH_PROCESS_ENV["LLMLIBRARIAN_RERANK"] == "0"
+
+
+def test_apply_watch_process_env_sets_every_key(monkeypatch):
+    for key in pal.WATCH_PROCESS_ENV:
+        monkeypatch.delenv(key, raising=False)
+    pal._apply_watch_process_env()
+    for key, value in pal.WATCH_PROCESS_ENV.items():
+        assert os.environ[key] == value

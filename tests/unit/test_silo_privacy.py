@@ -334,6 +334,7 @@ def none_policy(db: str, monkeypatch: pytest.MonkeyPatch):
 
     set_silo_private(db, "tax-abc", True)
     monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS", "none")
+    monkeypatch.delenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", raising=False)
     monkeypatch.setattr(mcp_server, "_DB_PATH", db)
     return mcp_server
 
@@ -342,6 +343,7 @@ def test_default_policy_is_named(db: str, monkeypatch: pytest.MonkeyPatch) -> No
     import mcp_server
 
     monkeypatch.delenv("LLMLIBRARIAN_MCP_PRIVATE_READS", raising=False)
+    monkeypatch.delenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", raising=False)
     monkeypatch.setattr(mcp_server, "_DB_PATH", db)
     set_silo_private(db, "tax-abc", True)
     assert mcp_server._private_reads_policy() == "named"
@@ -392,6 +394,149 @@ def test_endpoint_policy_overrides_process_policy(db: str, monkeypatch: pytest.M
     finally:
         mcp_server._PRIVATE_READS.reset(token)
     assert mcp_server._private_reads_policy() == "named"
+
+
+def test_private_reads_allow_list_named_policy(db: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ALLOW restricts which private slugs named-policy endpoints may open."""
+    import mcp_server
+
+    set_silo_private(db, "tax-abc", True)
+    monkeypatch.setattr(mcp_server, "_DB_PATH", db)
+    monkeypatch.delenv("LLMLIBRARIAN_MCP_PRIVATE_READS", raising=False)
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", "not-this-slug")
+
+    assert mcp_server._private_reads_policy() == "named"
+    assert mcp_server._private_read_refusal("tax-abc")
+    assert mcp_server._private_read_refusal("recipes-def") is None
+
+    roster = mcp_server.list_silos()
+    assert [s["slug"] for s in roster["silos"]] == ["recipes-def"]
+    assert roster.get("private_silo_count") == 1
+    assert "tax-abc" not in {r["slug"] for r in mcp_server.silo_roster()["silos"]}
+
+
+def test_private_reads_allow_list_surfaces_allowed_private(db: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow-listed private silos appear on silo_roster so a model can name them."""
+    import mcp_server
+
+    set_silo_private(db, "tax-abc", True)
+    monkeypatch.setattr(mcp_server, "_DB_PATH", db)
+    monkeypatch.delenv("LLMLIBRARIAN_MCP_PRIVATE_READS", raising=False)
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", "tax-abc")
+
+    assert mcp_server._private_read_refusal("tax-abc") is None
+    lite = mcp_server.silo_roster()
+    assert any(r["slug"] == "tax-abc" and r.get("private") for r in lite["silos"])
+
+
+def test_private_reads_allow_list_none_policy_override(db: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ALLOW lets selected private silos through even when policy is none."""
+    import mcp_server
+
+    set_silo_private(db, "tax-abc", True)
+    monkeypatch.setattr(mcp_server, "_DB_PATH", db)
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS", "none")
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", "tax-abc")
+
+    assert mcp_server._private_read_refusal("tax-abc") is None
+    roster = mcp_server.silo_roster()
+    assert any(r["slug"] == "tax-abc" and r.get("private") for r in roster["silos"])
+
+
+@pytest.mark.parametrize(
+    ("policy", "allow", "opens"),
+    [
+        ("named", None, True),
+        ("named", "tax-abc", True),
+        ("named", "not-this-slug", False),
+        ("none", None, False),
+        ("none", "tax-abc", True),
+        ("none", "not-this-slug", False),
+    ],
+)
+def test_silo_resource_follows_the_allow_list(
+    db: str, monkeypatch: pytest.MonkeyPatch, policy: str, allow: str | None, opens: bool
+) -> None:
+    """silos://{slug} opens exactly the private silos the read tools would."""
+    import mcp_server
+
+    set_silo_private(db, "tax-abc", True)
+    monkeypatch.setattr(mcp_server, "_DB_PATH", db)
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS", policy)
+    if allow is None:
+        monkeypatch.delenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", raising=False)
+    else:
+        monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", allow)
+
+    assert (mcp_server._private_read_refusal("tax-abc") is None) is opens
+    if opens:
+        assert '"tax-abc"' in mcp_server.get_silo("tax-abc")
+    else:
+        with pytest.raises(ValueError, match="silo not found"):
+            mcp_server.get_silo("tax-abc")
+    assert '"recipes-def"' in mcp_server.get_silo("recipes-def")
+
+
+@pytest.mark.parametrize(
+    ("policy", "allow", "shown"),
+    [("named", None, True), ("named", "not-this-slug", False), ("none", None, False), ("none", "tax-abc", True)],
+)
+def test_watch_coverage_follows_the_allow_list(
+    db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, allow: str | None, shown: bool
+) -> None:
+    """Bookmarks, jobs and warnings must not name a private silo the endpoint can't read."""
+    import mcp_server
+
+    pal_home = tmp_path / ".pal"
+    pal_home.mkdir()
+    (tmp_path / "Recipes").mkdir()
+    # Tax has no folder on disk, so it also produces a skipped-bookmark warning.
+    bookmarks = [{"path": str(tmp_path / name), "name": name} for name in ("Tax", "Recipes")]
+    (pal_home / "registry.json").write_text(json.dumps({"bookmarks": bookmarks}), encoding="utf-8")
+    set_silo_private(db, "tax-abc", True)
+    monkeypatch.setenv("PAL_HOME", str(pal_home))
+    monkeypatch.setattr(mcp_server, "_DB_PATH", db)
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS", policy)
+    if allow is None:
+        monkeypatch.delenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", raising=False)
+    else:
+        monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", allow)
+
+    out = mcp_server.watch_coverage()
+    text = json.dumps(out)
+    assert ("tax-abc" in text or str(tmp_path / "Tax") in text) is shown
+    assert "recipes-def" in text
+
+
+def test_health_and_scope_note_do_not_name_unreadable_private_silos(
+    db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failure paths, background jobs and the "not searched" note follow the allow-list too."""
+    import mcp_server
+    import state
+
+    set_silo_private(db, "tax-abc", True)
+    monkeypatch.setattr(mcp_server, "_DB_PATH", db)
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS", "named")
+    failures = [{"path": str(tmp_path / name / "a.pdf"), "error": "x"} for name in ("Tax", "Recipes")]
+    monkeypatch.setattr(state, "get_last_failures", lambda _db: failures)
+    monkeypatch.setattr(
+        mcp_server,
+        "_active_background_jobs",
+        {"Tax": {"path": str(tmp_path / "Tax")}, "recipes-def": {"path": str(tmp_path / "Recipes")}},
+    )
+
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", "not-this-slug")
+    summary = mcp_server._collect_health_summary(include_audit=True)
+    assert summary["ingest_failures"] == {"last_failure_count": 2, "last_failures": [failures[1]]}
+    assert list(summary["active_background_jobs"]) == ["recipes-def"]
+    note = mcp_server._private_scope_note(None)
+    assert "tax-abc" not in json.dumps([summary, note], default=str)
+    assert note["excluded_private_silo_count"] == 1
+
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", "tax-abc")
+    assert len(mcp_server._collect_health_summary(include_audit=True)["ingest_failures"]["last_failures"]) == 2
+    assert mcp_server._private_scope_note(None)["excluded_private_silos"] == ["tax-abc"]
 
 
 def test_ledger_ignores_code_and_notes() -> None:
