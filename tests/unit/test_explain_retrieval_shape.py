@@ -3,7 +3,9 @@
 import mcp_server
 
 
-def test_explain_retrieval_hybrid_counts(monkeypatch):
+def test_explain_retrieval_hybrid_counts(monkeypatch, tmp_path):
+    monkeypatch.setattr(mcp_server, "_DB_PATH", str(tmp_path))
+
     def fake_run_retrieve(**kwargs):
         return {
             "chunks": [
@@ -39,7 +41,9 @@ def test_explain_retrieval_hybrid_counts(monkeypatch):
     assert "semantic-only" in out["signal_summary"]
 
 
-def test_explain_retrieval_vector_only_summary(monkeypatch):
+def test_explain_retrieval_vector_only_summary(monkeypatch, tmp_path):
+    monkeypatch.setattr(mcp_server, "_DB_PATH", str(tmp_path))
+
     def fake_run_retrieve(**kwargs):
         return {
             "chunks": [
