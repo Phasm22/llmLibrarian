@@ -3843,7 +3843,7 @@ def get_silo(slug: str) -> str:
     from state import list_silos as _list_silos
     all_silos = _list_silos(_DB_PATH)
     silo_info = next((s for s in all_silos if s.get("slug") == slug), None)
-    if silo_info is None or (silo_info.get("private") and _private_reads_policy() == "none"):
+    if silo_info is None or (silo_info.get("private") and not _private_slug_readable(slug)):
         raise ValueError(f"silo not found: {slug}")
     return json.dumps(silo_info, indent=2)
 
