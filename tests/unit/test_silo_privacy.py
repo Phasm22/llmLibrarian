@@ -443,6 +443,40 @@ def test_private_reads_allow_list_none_policy_override(db: str, monkeypatch: pyt
     assert any(r["slug"] == "tax-abc" and r.get("private") for r in roster["silos"])
 
 
+@pytest.mark.parametrize(
+    ("policy", "allow", "opens"),
+    [
+        ("named", None, True),
+        ("named", "tax-abc", True),
+        ("named", "not-this-slug", False),
+        ("none", None, False),
+        ("none", "tax-abc", True),
+        ("none", "not-this-slug", False),
+    ],
+)
+def test_silo_resource_follows_the_allow_list(
+    db: str, monkeypatch: pytest.MonkeyPatch, policy: str, allow: str | None, opens: bool
+) -> None:
+    """silos://{slug} opens exactly the private silos the read tools would."""
+    import mcp_server
+
+    set_silo_private(db, "tax-abc", True)
+    monkeypatch.setattr(mcp_server, "_DB_PATH", db)
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS", policy)
+    if allow is None:
+        monkeypatch.delenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", raising=False)
+    else:
+        monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", allow)
+
+    assert (mcp_server._private_read_refusal("tax-abc") is None) is opens
+    if opens:
+        assert '"tax-abc"' in mcp_server.get_silo("tax-abc")
+    else:
+        with pytest.raises(ValueError, match="silo not found"):
+            mcp_server.get_silo("tax-abc")
+    assert '"recipes-def"' in mcp_server.get_silo("recipes-def")
+
+
 def test_ledger_ignores_code_and_notes() -> None:
     """The repo silo indexed tests/unit/test_tax_resolver.py; its fixture strings
     became W-2 ledger rows."""
