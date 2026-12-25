@@ -98,7 +98,7 @@ _DEFAULT_WATCH_RESTART_ABOVE_MB = 600.0
 _DEFAULT_WATCH_MIN_UPTIME_SECONDS = 1800.0
 _DEFAULT_MIN_UPTIME_SECONDS = 3600.0
 _STARTED = time.monotonic()
-RESTART_EXIT_CODE = 75  # EX_TEMPFAIL: non-zero, so systemd's Restart=on-failure brings the server back
+RESTART_EXIT_CODE = 75  # EX_TEMPFAIL: non-zero, so systemd (Restart=on-failure) or launchd (KeepAlive) brings the server back
 
 
 def restart_above_bytes() -> float:
@@ -150,8 +150,48 @@ def watch_restart_above_bytes() -> float:
     return max(mb, 0.0) * 1024 * 1024
 
 
+def _macos_footprint_bytes() -> int:
+    """This process's physical footprint: what Activity Monitor calls Memory.
+
+    It counts compressed and swapped pages, so it matches VmRSS + VmSwap.
+    Resident size does not: an idle watcher shows 16 MB of its ~42 MB.
+    """
+    import ctypes
+
+    class _RUsageInfoV0(ctypes.Structure):
+        # struct rusage_info_v0, <sys/resource.h>
+        _fields_ = [("ri_uuid", ctypes.c_uint8 * 16)] + [
+            (name, ctypes.c_uint64)
+            for name in (
+                "ri_user_time",
+                "ri_system_time",
+                "ri_pkg_idle_wkups",
+                "ri_interrupt_wkups",
+                "ri_pageins",
+                "ri_wired_size",
+                "ri_resident_size",
+                "ri_phys_footprint",
+                "ri_proc_start_abstime",
+                "ri_proc_exit_abstime",
+            )
+        ]
+
+    try:
+        proc_pid_rusage = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage
+        proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        proc_pid_rusage.restype = ctypes.c_int
+        info = _RUsageInfoV0()
+        if proc_pid_rusage(os.getpid(), 0, ctypes.byref(info)) != 0:
+            return 0
+    except (OSError, AttributeError):
+        return 0
+    return int(info.ri_phys_footprint)
+
+
 def footprint_bytes() -> int:
-    """This process's resident plus swapped-out memory, from /proc/self/status (0 where unavailable)."""
+    """This process's resident plus swapped-out memory (0 where unavailable)."""
+    if sys.platform == "darwin":
+        return _macos_footprint_bytes()
     total = 0
     try:
         with open("/proc/self/status") as f:
