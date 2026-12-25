@@ -80,8 +80,13 @@ def test_unload_drops_client_and_chroma_model_references(monkeypatch):
     assert not st_cache
 
 
-def test_footprint_reads_proc_self():
-    assert model_idle.footprint_bytes() > 0
+def test_footprint_tracks_memory_use():
+    before = model_idle.footprint_bytes()
+    assert before > 0
+    block = bytearray(b"\x01") * (64 * 1024 * 1024)
+    grown = model_idle.footprint_bytes() - before
+    del block
+    assert 48 * 1024 * 1024 < grown < 96 * 1024 * 1024
 
 
 def test_restart_threshold_env(monkeypatch):
