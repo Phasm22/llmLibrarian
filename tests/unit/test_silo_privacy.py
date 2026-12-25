@@ -477,6 +477,68 @@ def test_silo_resource_follows_the_allow_list(
     assert '"recipes-def"' in mcp_server.get_silo("recipes-def")
 
 
+@pytest.mark.parametrize(
+    ("policy", "allow", "shown"),
+    [("named", None, True), ("named", "not-this-slug", False), ("none", None, False), ("none", "tax-abc", True)],
+)
+def test_watch_coverage_follows_the_allow_list(
+    db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, allow: str | None, shown: bool
+) -> None:
+    """Bookmarks, jobs and warnings must not name a private silo the endpoint can't read."""
+    import mcp_server
+
+    pal_home = tmp_path / ".pal"
+    pal_home.mkdir()
+    (tmp_path / "Recipes").mkdir()
+    # Tax has no folder on disk, so it also produces a skipped-bookmark warning.
+    bookmarks = [{"path": str(tmp_path / name), "name": name} for name in ("Tax", "Recipes")]
+    (pal_home / "registry.json").write_text(json.dumps({"bookmarks": bookmarks}), encoding="utf-8")
+    set_silo_private(db, "tax-abc", True)
+    monkeypatch.setenv("PAL_HOME", str(pal_home))
+    monkeypatch.setattr(mcp_server, "_DB_PATH", db)
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS", policy)
+    if allow is None:
+        monkeypatch.delenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", raising=False)
+    else:
+        monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", allow)
+
+    out = mcp_server.watch_coverage()
+    text = json.dumps(out)
+    assert ("tax-abc" in text or str(tmp_path / "Tax") in text) is shown
+    assert "recipes-def" in text
+
+
+def test_health_and_scope_note_do_not_name_unreadable_private_silos(
+    db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failure paths, background jobs and the "not searched" note follow the allow-list too."""
+    import mcp_server
+    import state
+
+    set_silo_private(db, "tax-abc", True)
+    monkeypatch.setattr(mcp_server, "_DB_PATH", db)
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS", "named")
+    failures = [{"path": str(tmp_path / name / "a.pdf"), "error": "x"} for name in ("Tax", "Recipes")]
+    monkeypatch.setattr(state, "get_last_failures", lambda _db: failures)
+    monkeypatch.setattr(
+        mcp_server,
+        "_active_background_jobs",
+        {"Tax": {"path": str(tmp_path / "Tax")}, "recipes-def": {"path": str(tmp_path / "Recipes")}},
+    )
+
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", "not-this-slug")
+    summary = mcp_server._collect_health_summary(include_audit=True)
+    assert summary["ingest_failures"] == {"last_failure_count": 2, "last_failures": [failures[1]]}
+    assert list(summary["active_background_jobs"]) == ["recipes-def"]
+    note = mcp_server._private_scope_note(None)
+    assert "tax-abc" not in json.dumps([summary, note], default=str)
+    assert note["excluded_private_silo_count"] == 1
+
+    monkeypatch.setenv("LLMLIBRARIAN_MCP_PRIVATE_READS_ALLOW", "tax-abc")
+    assert len(mcp_server._collect_health_summary(include_audit=True)["ingest_failures"]["last_failures"]) == 2
+    assert mcp_server._private_scope_note(None)["excluded_private_silos"] == ["tax-abc"]
+
+
 def test_ledger_ignores_code_and_notes() -> None:
     """The repo silo indexed tests/unit/test_tax_resolver.py; its fixture strings
     became W-2 ledger rows."""

@@ -887,7 +887,7 @@ def _collect_health_summary(*, include_audit: bool = False) -> dict:
         out["active_background_jobs"] = dict(_active_background_jobs)
         out["last_background_reindex"] = dict(_last_reindex_outcome)
 
-    return out
+    return _hide_unreadable_private_rows(out)
 
 
 def _derive_recommended_actions(silos: list[dict], summary: dict) -> list[str]:
@@ -1609,6 +1609,48 @@ def _roster_for_policy(result: dict) -> dict:
     return out
 
 
+def _hide_unreadable_private_rows(report: dict) -> dict:
+    """Drop entries that name a private silo this endpoint cannot read.
+
+    For diagnostics keyed by path or slug rather than a ``silos`` roster. Entries
+    match on the silo's slug or folder, so free-text warnings are covered too.
+    Totals computed before this call still count the hidden entries.
+    """
+    from state import list_silos as _list_silos
+
+    marks = [
+        mark
+        for s in _list_silos(_DB_PATH)
+        if s.get("private") and not _private_slug_readable(str(s.get("slug") or ""))
+        for mark in (str(s.get("slug") or ""), str(s.get("path") or ""))
+        if mark
+    ]
+    if not marks:
+        return report
+
+    def _named(value: object) -> bool:
+        if isinstance(value, dict):
+            return any(_named(k) or _named(v) for k, v in value.items())
+        if isinstance(value, (list, tuple)):
+            return any(_named(v) for v in value)
+        return any(mark in str(value) for mark in marks)
+
+    def _entry_named(key: object, value: object) -> bool:
+        # A record (job, outcome) goes when its own fields name the silo; a
+        # container goes on to be filtered, so its other entries survive.
+        scalars = [v for v in value.values() if not isinstance(v, (dict, list))] if isinstance(value, dict) else []
+        return _named(key) or _named(scalars)
+
+    def _clean(value: object) -> object:
+        if isinstance(value, dict):
+            return {k: _clean(v) for k, v in value.items() if not _entry_named(k, v)}
+        if isinstance(value, list):
+            return [v for v in value if not _named(v)]
+        return value
+
+    return _clean(report)  # type: ignore[return-value]
+
+
 def _private_scope_note(silo: str | None) -> dict:
     """Describe which silos an unscoped query deliberately skipped.
 
@@ -1634,11 +1676,16 @@ def _private_scope_note(silo: str | None) -> dict:
                 "user to run `pal ask --in <slug>` locally."
             ),
         }
+    # An allow-list hides the rest of the private silos: count them, don't name them.
+    readable = [slug for slug in skipped if _private_slug_readable(slug)]
+    hidden = len(skipped) - len(readable)
+    named = ", ".join(readable + ([f"{hidden} private silo(s) not readable from this endpoint"] if hidden else []))
     return {
-        "excluded_private_silos": skipped,
+        "excluded_private_silos": readable,
+        **({"excluded_private_silo_count": len(skipped)} if hidden else {}),
         "privacy_note": (
             "Unscoped query: "
-            + ", ".join(skipped)
+            + named
             + " were not searched because they are marked private. If the user's "
             "question is actually about one of them, either pass silo=<slug> "
             "explicitly or tell them to run `pal ask --in <slug>` locally."
@@ -2232,7 +2279,7 @@ def watch_coverage() -> dict:
     Unrelated to ChromaDB health: for corrupt/zero-chunk index issues use `repair_silo`; for stale content after edits use `trigger_reindex`.
     """
     from operations import op_watch_coverage
-    return op_watch_coverage(_DB_PATH)
+    return _hide_unreadable_private_rows(op_watch_coverage(_DB_PATH))
 
 
 @mcp.tool()
