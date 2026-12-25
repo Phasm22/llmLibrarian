@@ -45,8 +45,11 @@ mcp_up() { curl -fsS -m 3 http://127.0.0.1:8765/healthz; }
 searchable() { "$REPO/.venv/bin/python" "$T/mcp_probe.py" search "$REPO/.env.mcp" "$1" "$2"; }
 app_present() { pgrep -f "$APP_BIN"; }
 # Gatekeeper starts a refused app suspended before its first instruction and
-# leaves it there while the dialog is up, so a pid alone proves nothing.
-app_running() { ps -axo time=,command= | grep "$APP_BIN" | grep -v grep | grep -v '^ *0:00\.00 '; }
+# leaves it there while the dialog is up, so a pid alone proves nothing. Such a
+# process holds 32 KB of memory; a running app holds tens of MB. CPU time is a
+# poor test: one tick, 0:00.01, would already count as running.
+app_running() { ps -axo rss=,time=,command= | grep "$APP_BIN" | grep -v grep | awk '$1 > 1024 {print; n++} END {exit !n}'; }
+app_not_running() { ! app_running; }  # unlike absent, shows which copy is running
 gatekeeper_prompted() {
   log show --last 1m --style compact --predicate 'process == "syspolicyd"' | grep 'Prompt shown' | grep -o 'com\.llmlibrarian\.app' | tail -1 | grep .
 }
@@ -95,7 +98,7 @@ phase_app() {
   # signature must therefore be refused; a pass here means that has changed.
   check "quarantined copy is refused by Gatekeeper assessment" bash -c "! spctl --assess --type execute -vv '$copy'"
   open "$copy"; sleep 8
-  check "quarantined copy never runs" absent app_running
+  check "quarantined copy never runs" app_not_running
   check "Gatekeeper shows its warning for it" eventually 20 gatekeeper_prompted
   killall CoreServicesUIAgent 2>/dev/null
   quit_app
