@@ -276,6 +276,9 @@ def start_memory_guard(
 
 
 def _restart_process() -> None:
+    # The llmLibrarian loggers have no handler under uvicorn, so the warning above never reached the
+    # journal: eight planned restarts (2026-12-25..2027-01-01) showed up only as bare status=75 exits.
+    print("[llmLibrarian] memory guard: planned restart (exit 75) to return idle memory", file=sys.stderr, flush=True)
     logging.shutdown()
     os._exit(RESTART_EXIT_CODE)
 
