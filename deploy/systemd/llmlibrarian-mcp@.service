@@ -8,6 +8,10 @@ WorkingDirectory={{INSTALL_DIR}}
 ExecStart={{INSTALL_DIR}}/scripts/run_mcp_http.sh
 Restart=on-failure
 RestartSec=5
+# Exit 75 is the idle memory guard's planned restart (src/model_idle.py RESTART_EXIT_CODE): restart it,
+# but don't record it as a failure.
+SuccessExitStatus=75
+RestartForceExitStatus=75
 CPUQuota=80%
 MemoryMax=4G
 # Without a swap cap, growth past MemoryMax goes to swap instead of tripping a restart: the server sat on
